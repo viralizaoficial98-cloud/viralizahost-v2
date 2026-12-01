@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { createAuthClient } from '@/lib/supabase/server'
-import { VpsManageError, revealInitialAccess, addSshKey, availableInstalls, chooseInstall, getMyVps, listSshKeys, liveStatus, powerAction, reinstall, setRootPassword, vpsBackupOp, vpsBackups, vpsDetails, vpsFirewall, vpsFirewallOp, vpsMetrics } from '@/lib/vps/manage'
+import { VpsManageError, revealInitialAccess, addSshKey, availableInstalls, chooseInstall, getMyVps, liveStatus, powerAction, reinstall, setRootPassword, vpsAccess, vpsBackupOp, vpsBackups, vpsCapabilities, vpsDetails, vpsDns, vpsDnsOp, vpsDocker, vpsDockerOp, vpsFirewall, removeSshKey, vpsFirewallOp, vpsMetrics } from '@/lib/vps/manage'
 import { clientIp, rateLimit } from '@/lib/auth/rate-limit'
 
 export const dynamic = 'force-dynamic'
@@ -26,14 +26,15 @@ export async function GET(req: NextRequest, { params }: Ctx) {
     if (view === 'details') return NextResponse.json(await vpsDetails(me, id), ns)
     if (view === 'metrics') return NextResponse.json(await vpsMetrics(me, id, req.nextUrl.searchParams.get('range') === '7d' ? '7d' : '24h'), ns)
     if (view === 'backups') return NextResponse.json(await vpsBackups(me, id), ns)
+    if (view === 'access') return NextResponse.json(await vpsAccess(me, id), ns)
+    if (view === 'capabilities') return NextResponse.json(await vpsCapabilities(me, id), ns)
+    if (view === 'docker') return NextResponse.json(await vpsDocker(me, id), ns)
+    if (view === 'dns') return NextResponse.json(await vpsDns(me, id), ns)
     if (view === 'firewall') return NextResponse.json(await vpsFirewall(me, id), ns)
     if (req.nextUrl.searchParams.get('live') === '1') return NextResponse.json(await liveStatus(me, id), { headers: { 'Cache-Control': 'no-store' } })
     const vps = await getMyVps(me, id)
-    const [installs, keys] = await Promise.all([
-      vps.awaitingChoice || vps.manageable ? availableInstalls(me, id) : Promise.resolve([]),
-      vps.manageable ? listSshKeys(me, id).catch(() => []) : Promise.resolve([]),
-    ])
-    return NextResponse.json({ vps, installs, sshKeys: keys }, { headers: { 'Cache-Control': 'no-store' } })
+    const installs = vps.awaitingChoice || vps.manageable ? await availableInstalls(me, id) : []
+    return NextResponse.json({ vps, installs }, { headers: { 'Cache-Control': 'no-store' } })
   } catch (e) { return fail(e) }
 }
 
@@ -52,6 +53,9 @@ export async function POST(req: NextRequest, { params }: Ctx) {
       case 'reinstall': return NextResponse.json(await reinstall(me, id, { image: body.image, acceptDataLoss: body.acceptDataLoss, confirmText: body.confirmText }))
       case 'choose_install': return NextResponse.json(await chooseInstall(me, id, body.image))
       case 'backup_op': return NextResponse.json(await vpsBackupOp(me, id, { op: body.op, backupId: body.backupId, confirmText: body.confirmText }))
+      case 'ssh_key_remove': return NextResponse.json(await removeSshKey(me, id, { fingerprint: body.fingerprint, confirmText: body.confirmText }))
+      case 'docker_op': return NextResponse.json(await vpsDockerOp(me, id, { op: body.op, project: body.project, confirmText: body.confirmText }))
+      case 'dns_op': return NextResponse.json(await vpsDnsOp(me, id, body))
       case 'firewall_op': return NextResponse.json(await vpsFirewallOp(me, id, body))
       default: return NextResponse.json({ error: 'Operação inválida.' }, { status: 400 })
     }

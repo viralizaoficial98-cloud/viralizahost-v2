@@ -299,10 +299,13 @@ const hide = p => p.addStyleTag({ content: '[data-floating]{display:none!importa
     for (const [name, opts] of [['desktop', DESKTOP], ['iphone', IPHONE]]) {
       ;({ ctx, p } = await ctxFor(b, opts, c1.cookie))
       await p.goto(`${BASE}/vps/${sid}`, { waitUntil: 'domcontentloaded' })
+      const tab = async t => { await p.getByTestId(`vps-tab-${t}`).click(); await p.waitForTimeout(400) }   // o painel está organizado em separadores (Visão geral, Acesso, Segurança, Backups e monitorização, SO e aplicações, DNS)
       await p.getByTestId('vx-details').waitFor({ timeout: 20000 }); await p.getByTestId('vx-cpu').waitFor({ timeout: 15000 })
-      await p.getByTestId('vx-metric').first().waitFor({ timeout: 15000 })
-      await p.getByTestId('vx-fw-rule').first().waitFor({ timeout: 15000 }).catch(() => {}); await p.getByTestId('vx-backup').first().waitFor({ timeout: 15000 }).catch(() => {})
-      const counts = { backup: await p.getByTestId('vx-backup').count(), rule: await p.getByTestId('vx-fw-rule').count(), renew: await p.getByTestId('vx-renew').count(), upgrade: await p.getByTestId('vx-upgrade').count() }
+      const renew = await p.getByTestId('vx-renew').count(), upgrade = await p.getByTestId('vx-upgrade').count()
+      await tab('backups'); await p.getByTestId('vx-metric').first().waitFor({ timeout: 15000 }); await p.getByTestId('vx-backup').first().waitFor({ timeout: 15000 }).catch(() => {}); const backup = await p.getByTestId('vx-backup').count()
+      await tab('security'); await p.getByTestId('vx-fw-rule').first().waitFor({ timeout: 15000 }).catch(() => {}); const rule = await p.getByTestId('vx-fw-rule').count()
+      await tab('overview')
+      const counts = { backup, rule, renew, upgrade }
       ok(counts.backup >= 1 && counts.rule === 1 && counts.renew === 1 && counts.upgrade === 1, `${name}: ficha, métricas, backups, firewall, renovar e upgrade`, counts)
       ok(await overflow(p) <= 1, `${name}: sem deslocamento horizontal`)
       await hide(p); await p.screenshot({ path: `${OUT}/0${name === 'desktop' ? 3 : 4}-area-cliente-vps-${name}.png`, fullPage: true })
@@ -443,13 +446,16 @@ const hide = p => p.addStyleTag({ content: '[data-floating]{display:none!importa
     for (const [name, opts] of [['desktop', DESKTOP], ['iphone', IPHONE]]) {
       ;({ ctx, p } = await ctxFor(b, opts, c2.cookie))
       await p.goto(`${BASE}/vps/${autoSvc}`, { waitUntil: 'domcontentloaded' })
-      await p.getByTestId('vx-details').waitFor({ timeout: 20000 }); await p.getByTestId('vx-metric').first().waitFor({ timeout: 15000 })
-      await p.getByTestId('vx-backup').first().waitFor({ timeout: 15000 }).catch(() => {}); await p.getByTestId('vx-fw-rule').first().waitFor({ timeout: 15000 }).catch(() => {})
+      const tab = async t => { await p.getByTestId(`vps-tab-${t}`).click(); await p.waitForTimeout(400) }
+      await p.getByTestId('vx-details').waitFor({ timeout: 20000 })
+      await tab('backups'); await p.getByTestId('vx-metric').first().waitFor({ timeout: 15000 }); await p.getByTestId('vx-backup').first().waitFor({ timeout: 15000 }).catch(() => {})
+      await tab('security'); await p.getByTestId('vx-fw-rule').first().waitFor({ timeout: 15000 }).catch(() => {}); await tab('overview')
       await hide(p); await p.waitForTimeout(600)
       ok(await overflow(p) <= 1 && p.errors.length === 0, `${name}: painel do VPS sem deslocamento nem erros`)
       await p.screenshot({ path: `${OUT}/${name === 'desktop' ? 27 : 32}-painel-vps-${name}.png`, fullPage: true })
       if (name === 'desktop') {
-        for (const [tid, file] of [['vx-firewall', '28-firewall-desktop'], ['vx-backups', '29-backups-snapshot-desktop']]) {
+        for (const [tid, file, t] of [['vx-firewall', '28-firewall-desktop', 'security'], ['vx-backups', '29-backups-snapshot-desktop', 'backups']]) {
+          await tab(t)
           const el = p.getByTestId(tid); await el.scrollIntoViewIfNeeded(); await el.screenshot({ path: `${OUT}/${file}.png` })
         }
       }
