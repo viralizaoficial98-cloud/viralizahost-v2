@@ -222,7 +222,8 @@ http.createServer(async (req, res) => {
     const vm = createVm(it, { hostname: url.searchParams.get('hostname') || undefined }, sb.id, 'initial', false)
     return send(res, 200, { id: vm.id })
   }
-  if (p === '/_subs_clear' && req.method === 'POST') { const all = new URL(req.url, 'http://x').searchParams.get('all') === '1', used = new Set([...vms.values()].map(v => v.subscription_id)); for (const [k, v] of subs) if (all || v._orphan || !used.has(k)) subs.delete(k); return send(res, 200, { ok: true }) } // remove as subscrições avulsas e as sem VM (ambiguidade entre suítes)
+  // (as subscrições da conta «de produção» simulada, AzProd…, nunca se apagam)
+  if (p === '/_subs_clear' && req.method === 'POST') { const all = new URL(req.url, 'http://x').searchParams.get('all') === '1', used = new Set([...vms.values()].map(v => v.subscription_id)); for (const [k, v] of subs) if (!k.startsWith('AzProd') && (all || v._orphan || !used.has(k))) subs.delete(k); return send(res, 200, { ok: true }) } // remove as subscrições avulsas e as sem VM (ambiguidade entre suítes)
   if (p === '/_templates' && req.method === 'POST') { tplSet = url.searchParams.get('set') === 'al10' ? 'al10' : 'default'; return send(res, 200, { tplSet }) }
   if (p === '/_docker' && req.method === 'POST') { const v = vms.get(Number(url.searchParams.get('vm'))); if (!v) return send(res, 404, {}); v._docker = url.searchParams.get('on') !== '0'; return send(res, 200, { ok: true }) }
   if (p === '/_stats') return send(res, 200, { ...stats, purchases: Object.fromEntries(purchases), whois: whois.length, vpsPurchases: Object.fromEntries(vpsPurchases) })

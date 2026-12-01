@@ -27,6 +27,7 @@ export function VpsActivationPanel({ s, order, act, acting }: { s: any; order: a
   const [pw, setPw] = useState(''), [ssh, setSsh] = useState(''), [monarx, setMonarx] = useState(false), [ok, setOk] = useState(false)
   const [dvNote, setDvNote] = useState(''), [dvText, setDvText] = useState(''), [dvTpl, setDvTpl] = useState('')
   const [cs, setCs] = useState(false)
+  const [hk, setHk] = useState({ fp: '', channel: 'hpanel_console', note: '', text: '' })
   if (!v) return null
   const c = v.config, stage: VpsStage = v.stage
   const paid = order.payment_status === 'paid'
@@ -120,6 +121,24 @@ export function VpsActivationPanel({ s, order, act, acting }: { s: any; order: a
           <label className="flex items-start gap-2"><input type="checkbox" checked={monarx} onChange={e => setMonarx(e.target.checked)} data-testid="vps-monarx" /><span>Instalar Monarx (scanner de malware), se o sistema escolhido o suportar</span></label>
           <label className="flex items-start gap-2"><input type="checkbox" checked={ok} onChange={e => setOk(e.target.checked)} data-testid="vps-start-confirm" /><span>Confirmo que verifiquei o pagamento e <strong>autorizo a compra no fornecedor</strong> (custo e limites verificados pelo sistema).</span></label>
           <button disabled={busy || !ok || !pwOk} onClick={start} data-testid="vps-start-go" className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0A0A0A] text-white font-bold disabled:opacity-50"><Check size={14} /> Iniciar ativação e comprar</button>
+        </div>
+      )}
+      {stage === 'ready' && (
+        <div className="mt-4 rounded-xl border border-[#E2E2E2] bg-white p-3 text-xs" data-testid="vps-hostkey">
+          <p className="font-bold flex items-center gap-1.5"><ShieldCheck size={14} /> Terminal SSH: chave de host do servidor</p>
+          {v.hostKey?.trusted
+            ? <p className="mt-1" data-testid="vps-hostkey-current">Validada ({v.hostKey.channel}) em {when(v.hostKey.at)}: <span className="font-mono break-all">{v.hostKey.fingerprint}</span></p>
+            : <p className="mt-1 text-amber-800" data-testid="vps-hostkey-missing">{v.hostKey?.needsRevalidation ? 'A chave foi invalidada (reinstalação): o terminal está bloqueado até nova validação.' : 'Sem chave registada: o terminal SSH do cliente está bloqueado.'}</p>}
+          <p className="mt-2 text-[#555]">Obtenha a impressão digital por um canal <strong>independente</strong> do SSH (consola do hPanel: <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code>) e registe-a. Nunca copie a impressão digital de uma ligação feita a partir do portal.</p>
+          <div className="grid sm:grid-cols-[1fr_180px] gap-2 mt-2">
+            <input className={`${inp} font-mono`} placeholder="SHA256:…" value={hk.fp} onChange={e => setHk({ ...hk, fp: e.target.value })} data-testid="vps-hostkey-fp" />
+            <select className={inp} value={hk.channel} onChange={e => setHk({ ...hk, channel: e.target.value })} data-testid="vps-hostkey-channel"><option value="hpanel_console">Consola do hPanel</option><option value="support_ticket">Suporte do fornecedor</option><option value="in_person">Presencial</option><option value="other">Outro canal</option></select>
+          </div>
+          <div className="flex flex-wrap gap-2 items-center mt-2">
+            <input className={`${inp} max-w-[160px]`} placeholder="Escreva VALIDEI" value={hk.text} onChange={e => setHk({ ...hk, text: e.target.value })} data-testid="vps-hostkey-confirm" />
+            <button disabled={busy || hk.text.trim().toUpperCase() !== 'VALIDEI' || !hk.fp.trim()} onClick={() => act(s.id + 'hk', { action: 'vps_hostkey_register', serviceId: s.id, fingerprint: hk.fp.trim(), channel: hk.channel, confirmText: hk.text.trim() }).then(() => setHk({ ...hk, fp: '', text: '' }))} data-testid="vps-hostkey-save" className="px-3 py-1.5 rounded-lg bg-[#0A0A0A] text-white font-bold disabled:opacity-50">Registar chave validada</button>
+            {v.hostKey?.trusted && <button disabled={busy} onClick={() => act(s.id + 'hkr', { action: 'vps_hostkey_revoke', serviceId: s.id })} data-testid="vps-hostkey-revoke" className="px-3 py-1.5 rounded-lg border border-red-300 text-red-700 font-bold">Revogar</button>}
+          </div>
         </div>
       )}
     </section>

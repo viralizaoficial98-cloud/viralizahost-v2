@@ -1,5 +1,6 @@
 'use client'
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { VpsTerminal } from './VpsTerminal'
 import { AlertTriangle, Check, Container, Copy, Globe, Info, KeyRound, Loader2, Terminal, Trash2 } from 'lucide-react'
 
 // Painéis do detalhe «Os meus VPS»: Acesso, Docker Manager e DNS. Todos chamam /api/client/vps/:id (posse verificada no servidor);
@@ -15,7 +16,7 @@ export type Caps = Record<string, Capability>
 export async function post(id: string, body: Record<string, unknown>) {
   const r = await fetch(`/api/client/vps/${id}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   const j = await r.json().catch(() => ({}))
-  if (!r.ok) throw new Error(j.error ?? 'Operação indisponível de momento.')
+  if (!r.ok) throw Object.assign(new Error(j.error ?? 'Operação indisponível de momento.'), { code: j.code as string | undefined })
   return j
 }
 export async function get<T>(id: string, view: string): Promise<T> {
@@ -50,8 +51,9 @@ const ORIGIN: Record<AccessKey['origin'], { label: string; tone: string }> = {
   provider: { label: 'Gerida pelo fornecedor', tone: 'bg-slate-100 text-slate-700 border-slate-300' },
 }
 
-export function AccessSummary({ ip, user, onManage }: { ip: string | null; user: string; onManage?: () => void }) {
+export function AccessSummary({ ip, user, onManage, terminalId }: { ip: string | null; user: string; onManage?: () => void; terminalId?: string }) {
   const cmd = ip ? `ssh ${user}@${ip}` : null
+  const [term, setTerm] = useState(false)
   return (
     <section className={`${card} border-[#F5B700]/60`} aria-labelledby="access-sum-title" data-testid="vps-access">
       <h2 id="access-sum-title" className="font-black text-[#0B0B0D] mb-3 flex items-center gap-2"><Terminal size={18} className="text-[#B45309]" /> Acesso ao VPS</h2>
@@ -60,7 +62,10 @@ export function AccessSummary({ ip, user, onManage }: { ip: string | null; user:
         <div><dt className="text-[#64748B]">Utilizador</dt><dd className="font-mono font-semibold" data-testid="vps-user">{user}</dd></div>
         <div><dt className="text-[#64748B]">Porta</dt><dd className="font-mono font-semibold">22</dd></div>
       </dl>
-      {cmd && <div className="flex flex-wrap items-center gap-3 p-3 rounded-xl bg-[#0B0B0D] text-[#F5F5F5] font-mono text-sm overflow-x-auto"><code data-testid="vps-ssh">{cmd}</code><CopyButton dark text={cmd} label="Copiar comando SSH" /></div>}
+      {cmd && <div className="flex flex-wrap items-center gap-3 p-3 rounded-xl bg-[#0B0B0D] text-[#F5F5F5] font-mono text-sm overflow-x-auto"><code data-testid="vps-ssh">{cmd}</code><CopyButton dark text={cmd} label="Copiar comando SSH" />
+        {terminalId && !term && <button type="button" className="ml-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#F5B700] text-black font-sans font-bold text-sm" onClick={() => setTerm(true)} data-testid="vps-terminal-open"><Terminal size={14} /> Abrir terminal SSH</button>}</div>}
+      {terminalId && term && <div className="mt-3"><VpsTerminal id={terminalId} user={user} onClose={() => setTerm(false)} /></div>}
+      {terminalId && <p className="text-xs text-[#64748B] mt-2">O PowerShell ou o Terminal continuam disponíveis (e são a forma de usar uma chave privada).</p>}
       {onManage && <button type="button" className="mt-3 text-sm font-bold underline text-[#0B0B0D]" onClick={onManage} data-testid="vps-go-access">Gerir chaves SSH e palavra-passe root</button>}
     </section>
   )
@@ -119,7 +124,7 @@ export function AccessPanel({ id, ip, user, pwSet, version, onChanged, secure }:
   const cmd = ip ? `ssh ${user}@${ip}` : null
   return (
     <div className="space-y-4">
-      <AccessSummary ip={ip} user={user} />
+      <AccessSummary ip={ip} user={user} terminalId={id} />
       <section className={card} aria-labelledby="guide-title" data-testid="vps-guide">
         <h2 id="guide-title" className="font-black text-[#0B0B0D] mb-3">Primeiro acesso, passo a passo</h2>
         <ol className="space-y-3 text-sm text-[#334155] list-decimal pl-5">

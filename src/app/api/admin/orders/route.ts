@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { confirmNotPurchased, deliverManualVps, isServerVps, linkVps, reconcileVps, vpsContext } from '@/lib/vps/provisioning'
 import { ActivationError as VpsActivationError, approveVpsDivergence, completeVpsSetup, startVpsActivation, vpsAdminView } from '@/lib/vps/activation'
+import { HostKeyError, hostKeyStates, registerHostKey, revokeHostKey } from '@/lib/vps/hostkeys'
 import { createAdminWriteClient, createServiceClient } from '@/lib/supabase/server'
 import { requireAdminRole } from '@/lib/api/require-admin'
 import { getPool } from '@/lib/db/pool'
@@ -103,6 +104,9 @@ export async function GET(req: NextRequest) {
       vpsViews[sv.id] = await vpsAdminView(c, raw ?? null, { paymentStatus: ord?.payment_status ?? null, serviceActive: sv.provisioning_status === 'active' })
     } catch (e) { console.error('[admin/orders vps-view]', (e as Error).message) }
   }
+  // Terminal SSH: estado da chave de host de todos os VPS numa só consulta (sem N+1)
+  const hks = await hostKeyStates(Object.keys(vpsViews)).catch(() => ({} as Awaited<ReturnType<typeof hostKeyStates>>))
+  for (const id of Object.keys(vpsViews)) vpsViews[id].hostKey = hks[id] ?? { trusted: null, needsRevalidation: false, lastReason: null }
   const out = await Promise.all((orders ?? []).map(async (o: any) => {
     const pays = allPays.filter((p: any) => p.order_id === o.id)
     const proofPath = pays.find((p: any) => p.proof_url)?.proof_url ?? o.proof_file
@@ -133,7 +137,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   let adminId: string
   try { adminId = await requireAdminRole() } catch { return NextResponse.json({ error: 'Unauthorized' }, { status: 401 }) }
-  const body = await req.json().catch(() => ({})) as { password?: string; generate?: boolean; sshKey?: string; monarx?: boolean; confirm?: boolean; kind?: string; templateId?: string; confirmText?: string; vmId?: string; ip?: string; domain?: string; confirmed?: boolean; caseAction?: 'propose' | 'replace' | 'refund' | 'resolve'; orderItemId?: string; available?: boolean; orderId?: string; serviceId?: string; paymentId?: string; action?: string; notes?: string; reason?: string; externalRef?: string; flag?: string | null }
+  const body = await req.json().catch(() => ({})) as { password?: string; generate?: boolean; sshKey?: string; monarx?: boolean; confirm?: boolean; kind?: string; templateId?: string; confirmText?: string; vmId?: string; ip?: string; domain?: string; confirmed?: boolean; caseAction?: 'propose' | 'replace' | 'refund' | 'resolve'; orderItemId?: string; available?: boolean; orderId?: string; serviceId?: string; paymentId?: string; action?: string; notes?: string; reason?: string; externalRef?: string; flag?: string | null; fingerprint?: string; algorithm?: string; channel?: string }
   const db = getPool()
   const log = (action: string, entity: string, id: string, description: string) =>
     db.query("INSERT INTO activity_logs (id, profile_id, action, entity_type, entity_id, description) VALUES (UUID(), ?, 'update', ?, ?, ?)", [adminId, entity, id, `${action}: ${description}`]).catch(() => {})
@@ -251,6 +255,19 @@ export async function POST(req: NextRequest) {
         const [[s]] = await db.query('SELECT order_id FROM services WHERE id = ?', [body.serviceId]) as any
         if (s) await refreshOrderActivation(s.order_id)
         return NextResponse.json({ ok: true, approved: a.approved, result: r })
+      }
+      // Terminal SSH: registar (ou revogar) a impressão digital da chave de host de um VPS, validada por um canal independente
+      case 'vps_hostkey_register': {
+        try {
+          const r = await registerHostKey(adminId, body.serviceId!, { fingerprint: body.fingerprint, algorithm: body.algorithm, channel: body.channel, note: body.notes, confirmText: body.confirmText })
+          await log('vps_hostkey_register', 'service', body.serviceId!, `chave de host registada (${r.fingerprint}) para a VM ${r.vmId}; canal ${String(body.channel)}`)
+          return NextResponse.json({ ok: true, ...r })
+        } catch (e) { if (e instanceof HostKeyError) return NextResponse.json({ error: e.message }, { status: e.status }); throw e }
+      }
+      case 'vps_hostkey_revoke': {
+        const n = await revokeHostKey(body.serviceId!)
+        await log('vps_hostkey_revoke', 'service', body.serviceId!, `chave de host revogada (${n})`)
+        return NextResponse.json({ ok: true, revoked: n })
       }
       case 'vps_confirm_not_purchased': {
         await confirmNotPurchased(body.serviceId!, body.notes ?? '', adminId)
