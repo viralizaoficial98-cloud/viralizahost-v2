@@ -16,13 +16,19 @@ export async function trustedHostKey(serviceId: string, vmId: string): Promise<H
   const [rows] = await getPool().query("SELECT * FROM vps_host_keys WHERE service_id = ? AND provider_vm_id = ? AND status = 'trusted' ORDER BY created_at DESC LIMIT 1", [serviceId, String(vmId)]) as any
   return rows[0] ?? null
 }
-/** Estado para o painel: chave em vigor, ou a última substituída (a pedir nova validação). */
-export async function hostKeyState(serviceId: string) {
-  const [rows] = await getPool().query("SELECT fingerprint, algorithm, status, validation_channel, note, created_at, superseded_reason, provider_vm_id FROM vps_host_keys WHERE service_id = ? ORDER BY created_at DESC LIMIT 3", [serviceId]) as any
-  const cur = (rows as any[]).find(r => r.status === 'trusted') ?? null
-  const last = (rows as any[])[0] ?? null
-  return { trusted: cur ? { fingerprint: cur.fingerprint, algorithm: cur.algorithm, channel: cur.validation_channel, at: String(cur.created_at), vmId: cur.provider_vm_id } : null, needsRevalidation: !cur && !!last && last.status === 'superseded', lastReason: last?.superseded_reason ?? null }
+/** Estado para o painel (uma única consulta para vários serviços): chave em vigor, ou a última substituída (a pedir nova validação). */
+export async function hostKeyStates(serviceIds: string[]) {
+  const out: Record<string, { trusted: { fingerprint: string; algorithm: string | null; channel: string; at: string; vmId: string } | null; needsRevalidation: boolean; lastReason: string | null }> = {}
+  if (!serviceIds.length) return out
+  const [rows] = await getPool().query(`SELECT service_id, fingerprint, algorithm, status, validation_channel, created_at, superseded_reason, provider_vm_id FROM vps_host_keys
+    WHERE service_id IN (${serviceIds.map(() => '?').join(',')}) ORDER BY created_at DESC`, serviceIds) as any
+  for (const id of serviceIds) {
+    const mine = (rows as any[]).filter(r => r.service_id === id), cur = mine.find(r => r.status === 'trusted') ?? null, last = mine[0] ?? null
+    out[id] = { trusted: cur ? { fingerprint: cur.fingerprint, algorithm: cur.algorithm, channel: cur.validation_channel, at: String(cur.created_at), vmId: cur.provider_vm_id } : null, needsRevalidation: !cur && !!last && last.status === 'superseded', lastReason: last?.superseded_reason ?? null }
+  }
+  return out
 }
+export async function hostKeyState(serviceId: string) { return (await hostKeyStates([serviceId]))[serviceId] }
 
 export async function registerHostKey(adminId: string, serviceId: string, input: { fingerprint?: unknown; algorithm?: unknown; channel?: unknown; note?: unknown; confirmText?: unknown }) {
   if (String(input.confirmText ?? '').trim().toUpperCase() !== 'VALIDEI') throw new HostKeyError('Escreva VALIDEI para confirmar que a impressão digital foi verificada por um canal independente.')

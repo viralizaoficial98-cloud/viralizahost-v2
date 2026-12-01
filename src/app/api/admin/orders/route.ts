@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { confirmNotPurchased, deliverManualVps, isServerVps, linkVps, reconcileVps, vpsContext } from '@/lib/vps/provisioning'
 import { ActivationError as VpsActivationError, approveVpsDivergence, completeVpsSetup, startVpsActivation, vpsAdminView } from '@/lib/vps/activation'
-import { HostKeyError, registerHostKey, revokeHostKey } from '@/lib/vps/hostkeys'
+import { HostKeyError, hostKeyStates, registerHostKey, revokeHostKey } from '@/lib/vps/hostkeys'
 import { createAdminWriteClient, createServiceClient } from '@/lib/supabase/server'
 import { requireAdminRole } from '@/lib/api/require-admin'
 import { getPool } from '@/lib/db/pool'
@@ -104,6 +104,9 @@ export async function GET(req: NextRequest) {
       vpsViews[sv.id] = await vpsAdminView(c, raw ?? null, { paymentStatus: ord?.payment_status ?? null, serviceActive: sv.provisioning_status === 'active' })
     } catch (e) { console.error('[admin/orders vps-view]', (e as Error).message) }
   }
+  // Terminal SSH: estado da chave de host de todos os VPS numa só consulta (sem N+1)
+  const hks = await hostKeyStates(Object.keys(vpsViews)).catch(() => ({} as Awaited<ReturnType<typeof hostKeyStates>>))
+  for (const id of Object.keys(vpsViews)) vpsViews[id].hostKey = hks[id] ?? { trusted: null, needsRevalidation: false, lastReason: null }
   const out = await Promise.all((orders ?? []).map(async (o: any) => {
     const pays = allPays.filter((p: any) => p.order_id === o.id)
     const proofPath = pays.find((p: any) => p.proof_url)?.proof_url ?? o.proof_file

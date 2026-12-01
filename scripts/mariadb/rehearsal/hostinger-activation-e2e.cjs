@@ -152,7 +152,8 @@ class S {
     await integ.getByTestId('registrar-save').click(); await notice()
     await orders.bringToFront()
     await orders.getByRole('button', { name: 'Actualizar' }).first().click()
-    await orders.waitForTimeout(1500)
+    // espera o motivo «inactiva» (a lista pode demorar mais com muitos serviços na base de ensaio) em vez de uma pausa fixa
+    await row(main.order_number).getByTestId('hostinger-reason').filter({ hasText: /inactiva/ }).waitFor({ timeout: 20000 }).catch(() => {})
     ok(await row(main.order_number).getByTestId('hostinger-open').count() === 0 && /inactiva/.test(await row(main.order_number).getByTestId('hostinger-reason').innerText()), 'integração inactiva: botão escondido, fluxo manual com o motivo')
     const r = await adm.req(`/api/admin/registrar/hostinger?serviceId=${domSvc.id}`)
     ok(r.json?.preview?.next === 'blocked' && /inactiva/.test(r.json.preview.blockers.join(' ')), 'servidor também recusa com a integração inactiva')
