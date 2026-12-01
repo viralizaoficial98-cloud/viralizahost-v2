@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { createAuthClient } from '@/lib/supabase/server'
-import { VpsManageError, addSshKey, availableInstalls, chooseInstall, getMyVps, listSshKeys, liveStatus, powerAction, reinstall, setRootPassword, vpsBackupOp, vpsBackups, vpsDetails, vpsFirewall, vpsFirewallOp, vpsMetrics } from '@/lib/vps/manage'
+import { VpsManageError, revealInitialAccess, addSshKey, availableInstalls, chooseInstall, getMyVps, listSshKeys, liveStatus, powerAction, reinstall, setRootPassword, vpsBackupOp, vpsBackups, vpsDetails, vpsFirewall, vpsFirewallOp, vpsMetrics } from '@/lib/vps/manage'
 import { clientIp, rateLimit } from '@/lib/auth/rate-limit'
 
 export const dynamic = 'force-dynamic'
@@ -47,6 +47,8 @@ export async function POST(req: NextRequest, { params }: Ctx) {
       case 'start': case 'stop': case 'restart': return NextResponse.json(await powerAction(me, id, String(body.action)))
       case 'root_password': return NextResponse.json(await setRootPassword(me, id, body.password))
       case 'ssh_key': return NextResponse.json(await addSshKey(me, id, body.key))
+      // Senha inicial: devolvida UMA vez, nunca em cache
+      case 'reveal_access': return NextResponse.json(await revealInitialAccess(me, id), { headers: { 'Cache-Control': 'no-store' } })
       case 'reinstall': return NextResponse.json(await reinstall(me, id, { image: body.image, acceptDataLoss: body.acceptDataLoss, confirmText: body.confirmText }))
       case 'choose_install': return NextResponse.json(await chooseInstall(me, id, body.image))
       case 'backup_op': return NextResponse.json(await vpsBackupOp(me, id, { op: body.op, backupId: body.backupId, confirmText: body.confirmText }))

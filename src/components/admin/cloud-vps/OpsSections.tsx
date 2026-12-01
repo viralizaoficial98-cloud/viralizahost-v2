@@ -3,6 +3,7 @@ import Link from 'next/link'
 import { useCallback, useEffect, useState } from 'react'
 import { RefreshCw, ShieldAlert } from 'lucide-react'
 import { Badge, Bars, btn, card, cvApi, cvPost, d10, dt, ErrorBox, input, Kpi, kz, money, Msg, Pager, Spinner } from './ui'
+import { VPS_STAGE_LABEL, type VpsStage } from '@/lib/vps/stages'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const SVC_LABEL: Record<string, string> = { active: 'Activos', suspended: 'Suspensos', pending: 'Pendentes', pending_provisioning: 'Por aprovisionar', expired: 'Expirados', cancelled: 'Cancelados' }
@@ -222,14 +223,14 @@ export function ProvisioningSection() {
       </div>
       <Msg m={msg} />
       {!d ? <Spinner /> : <>
-        {d.pending.length > 0 && <div className={`${card} p-4 text-xs`}><p className="font-bold text-sm mb-2">Pagos sem compra iniciada ({d.pending.length})</p><ul className="space-y-1">{d.pending.map((p: any) => <li key={p.service_id}>{p.order_number} · {p.service_name} · {p.email} — {p.provisioning_error ?? p.provisioning_status}</li>)}</ul></div>}
+        {d.pending.length > 0 && <div className={`${card} p-4 text-xs`}><p className="font-bold text-sm mb-2">Pagos, a aguardar «Iniciar ativação» ({d.pending.length})</p><ul className="space-y-1">{d.pending.map((p: any) => <li key={p.service_id} data-testid="cv-pending-row"><Link className="underline font-bold" href={`/admin/orders?filtro=vps&encomenda=${encodeURIComponent(p.order_number)}`}>{p.order_number}</Link> · {p.service_name} · {p.email} — {p.provisioning_error ?? p.provisioning_status}</li>)}</ul></div>}
         <div className={`${card} overflow-x-auto`}>
           <table className="w-full text-xs min-w-[820px]">
             <thead><tr className="text-left text-[#64748B] uppercase"><th className="p-3">Encomenda / pedido</th><th>Estado</th><th>Item / custo</th><th>VM</th><th>Acesso</th><th>Mensagem</th><th>Actualizado</th></tr></thead>
             <tbody>{d.ops.length === 0 ? <tr><td className="p-3" colSpan={7}>Sem operações.</td></tr> : d.ops.map((o: any) => (
               <tr key={o.id} className="border-t border-[#F1F5F9] align-top" data-testid="cv-op-row">
-                <td className="p-3">{o.order_number ?? '—'}{o.request_ref && <><br /><span className="font-mono">{o.request_ref}</span></>}<br /><span className="text-[#94A3B8]">{o.email}</span></td>
-                <td><Badge tone={TONE[o.status] ?? 'gray'}>{o.status}</Badge><br /><span className="text-[#94A3B8]">{o.mode} · {o.attempts} tent.</span></td>
+                <td className="p-3">{o.order_number ? <Link className="underline font-bold" href={`/admin/orders?filtro=vps&encomenda=${encodeURIComponent(o.order_number)}`}>{o.order_number}</Link> : '—'}{o.request_ref && <><br /><span className="font-mono">{o.request_ref}</span></>}<br /><span className="text-[#94A3B8]">{o.email}</span></td>
+                <td><Badge tone={TONE[o.status] ?? 'gray'}>{o.status}</Badge><br /><span className="text-[#334155] font-semibold" data-testid="cv-op-stage">{VPS_STAGE_LABEL[o.stage as VpsStage] ?? ''}</span><br /><span className="text-[#94A3B8]">{o.mode} · {o.attempts} tent.</span></td>
                 <td>{o.item_id}<br />{money(o.expected_cost_minor, o.currency)} (limite {money(o.cost_limit_minor, o.currency)})</td>
                 <td>{o.provider_vm_id ?? '—'}<br />{o.ipv4 ?? ''} {o.provider_status ? `(${o.provider_status})` : ''}</td>
                 <td>{o.access_configured_at ? o.access_method : <span className="text-amber-700">por definir</span>}</td>

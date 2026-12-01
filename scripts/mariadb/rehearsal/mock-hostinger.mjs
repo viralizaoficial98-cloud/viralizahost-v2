@@ -75,7 +75,11 @@ const vpsCatalog = () => [
 // Preços REAIS da auditoria (loja brasileira, cêntimos de BRL): [meses, renovação, inicial]
 const BR = { kvm1: [1, 4096, 51200, 4096000, [[1, 8799, 5299], [12, 81588, 39588], [24, 143976, 71976]]], kvm2: [2, 8192, 102400, 8192000, [[1, 10899, 7099], [12, 106788, 59988], [24, 187176, 103176]]],
   kvm4: [4, 16384, 204800, 16384000, [[1, 19699, 12999], [12, 191988, 83988], [24, 359976, 143976]]], kvm8: [8, 32768, 409600, 32768000, [[1, 35999, 25999], [12, 335988, 167988], [24, 623976, 287976]]] }
-const brPrices = (k, name) => BR[k][4].map(([m, price, first]) => ({ id: `hostingercombr-vps-${k}-brl-${m}m`, name: `${name} BR (${m})`, currency: 'BRL', price, first_period_price: first, period: m, period_unit: 'month' }))
+const brPrices = (k, name) => BR[k][4].flatMap(([m, price, first]) => {
+  const base = { name: `${name} BR (${m})`, currency: 'BRL', price, first_period_price: first, period: m, period_unit: 'month' }
+  // ids «-brl-1y» / «-brl-2y» (formato do catálogo real) além de «-brl-12m» / «-brl-24m»
+  return [{ id: `hostingercombr-vps-${k}-brl-${m}m`, ...base }, ...(m === 12 || m === 24 ? [{ id: `hostingercombr-vps-${k}-brl-${m / 12}y`, ...base }] : [])]
+})
 const vpsCatalogExtra = () => [
   { id: 'hostingercombr-vps-kvm1', name: 'KVM 1 (BR)', category: 'VPS', metadata: { cpus: 1, memory: 4096, disk_space: 51200, bandwidth: 4096000 },
     prices: [...[[1, 1199, 499], [12, 7188, 5988]].map(([m, price, first]) => ({ id: `hostingercombr-vps-kvm1-usd-${m}m`, name: `KVM 1 BR (${m})`, currency: 'USD', price, first_period_price: first, period: m, period_unit: 'month' })), ...brPrices('kvm1', 'KVM 1')] },
@@ -93,9 +97,13 @@ const TEMPLATES = [
   { id: 1200, name: 'AlmaLinux 9 with cPanel', description: 'cPanel & WHM (licença paga)' }, { id: 1201, name: 'Ubuntu 24.04 with CyberPanel', description: 'CyberPanel + OpenLiteSpeed' },
   { id: 1204, name: 'Ubuntu 24.04 with Plesk', description: 'Plesk Obsidian (licença paga)' }, { id: 1202, name: 'Ubuntu 24.04 with n8n', description: 'n8n (automação)' },
   { id: 1299, name: 'Debian 12 with Ensaio Erro', description: 'Instalação que falha (ensaio)' },
+  { id: 1230, name: 'AlmaLinux 9', description: 'AlmaLinux 9' },
   { id: 1210, name: 'Ubuntu 24.04 with Ollama', description: 'Ollama (modelos de IA locais)' }, { id: 1211, name: 'Ubuntu 24.04 with MySQL', description: 'MySQL 8' },
   { id: 1212, name: 'Ubuntu 24.04 with Odoo', description: 'Odoo (ERP)' }, { id: 1213, name: 'Ubuntu 24.04 with Node.js', description: 'Node.js LTS' },
 ]
+// POST /_templates?set=al10: o template «AlmaLinux 9» (1230) deixa de existir e a Hostinger passa a sugerir «AlmaLinux 10» (1231)
+let tplSet = 'default'
+const templatesNow = () => tplSet === 'al10' ? [...TEMPLATES.filter(t => t.id !== 1230), { id: 1231, name: 'AlmaLinux 10', description: 'AlmaLinux 10' }] : TEMPLATES
 const fwView = f => ({ id: f.id, name: f.name, is_synced: f.synced, rules: f.rules, created_at: now(), updated_at: now() })
 const isPanelOrApp = id => / with /.test(TEMPLATES.find(t => t.id === Number(id))?.name ?? '')
 // Estado derivado do tempo: criação/instalação, ligar/desligar/reiniciar e reinstalação terminam sozinhos
@@ -115,6 +123,7 @@ const vmView = vm => {
 }
 const installAction = (vm, templateId, base) => addAction(vm, 'vps_install', base + (isPanelOrApp(templateId) ? VPS_READY : 0), Number(templateId) === 1299 ? 'error' : 'success')
 const ROOT_PW = /^(?=.*[A-Z])(?=.*[a-z])(?=.*\d)(?=.*[-().&@?'#;/,+])[A-Za-z\d\-().&@?'#;/,+]{12,50}$/
+const STRICT_PW = /^(?=.*[A-Z])(?=.*[a-z])(?=.*\d)(?=.*[#+?@])[A-Za-z\d#+?@]{12,50}$/ // setup.password (especificação 3.9.2)
 const LEAKED = ['Password123#', 'Viraliza#Teste1']
 function createVm(it, setup, subscription, state = 'creating', count = true) {
   const id = ++seq
@@ -139,6 +148,7 @@ const seedVm = (id, it, tpl, sub, extra = {}) => vms.set(id, { id, subscription_
 const subs = new Map() // subscription_id → dados (custos/renovação)
 const fws = new Map()  // firewall id → { id, name, rules, vms:Set }
 let dcSet = 'default'
+let nextPurchase = null
 const TEN_DCS = [
   { id: 301, name: 'bnk', location: 'LT', city: 'Vilnius', continent: 'Europe' }, { id: 302, name: 'sin1', location: 'sg', city: 'Singapore', continent: 'Asia' },
   { id: 303, name: 'fast', location: 'Gb', city: 'Manchester', continent: 'Europe' }, { id: 304, name: 'mum2', location: 'IN', city: 'Mumbai 2', continent: 'Asia' },
@@ -195,6 +205,25 @@ http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`)
   const p = url.pathname
   if (p === '/_dcs' && req.method === 'POST') { dcSet = new URL(req.url, 'http://x').searchParams.get('set') === 'ten' ? 'ten' : 'default'; return send(res, 200, { dcSet }) }
+  // Controlos de ensaio (antes da autenticação): POST /_next?mode=erro500|erro500vm|ok  (a PRÓXIMA compra cria a subscrição e responde 500;
+  // «erro500vm» cria também a VM em «initial»); POST /_sub?name=KVM 2&period=12 (subscrição avulsa recente, sem VM);
+  // POST /_materialize?subscription=ID (a VM da subscrição passa a existir em «initial»); POST /_subs_clear; POST /_templates?set=al10|default
+  if (p === '/_next' && req.method === 'POST') { nextPurchase = url.searchParams.get('mode') === 'ok' ? null : url.searchParams.get('mode'); return send(res, 200, { nextPurchase }) }
+  if (p === '/_sub' && req.method === 'POST') {
+    const name = url.searchParams.get('name') || 'KVM 2', period = Number(url.searchParams.get('period') || 12), id = `Azz${(++seq).toString(36)}`
+    subs.set(id, { id, name, status: 'active', billing_period: period, billing_period_unit: url.searchParams.get('unit') || 'month', currency_code: 'BRL', total_price: 59988, renewal_price: 106788, is_auto_renewed: true, created_at: now(), expires_at: null, next_billing_at: new Date(Date.now() + 30 * 86400000).toISOString(), _orphan: true })
+    return send(res, 200, { id })
+  }
+  if (p === '/_materialize' && req.method === 'POST') {
+    const sb = subs.get(url.searchParams.get('subscription')); if (!sb) return send(res, 404, { message: 'subscrição inexistente' })
+    const base = String(sb.name).replace(/\s*\(.*\)\s*$/, '').toLowerCase()
+    const it = vpsCatalog().find(i => String(i.name).replace(/\s*\(.*\)\s*$/, '').toLowerCase() === base)
+    if (!it) return send(res, 422, { message: 'produto desconhecido' })
+    const vm = createVm(it, { hostname: url.searchParams.get('hostname') || undefined }, sb.id, 'initial', false)
+    return send(res, 200, { id: vm.id })
+  }
+  if (p === '/_subs_clear' && req.method === 'POST') { const used = new Set([...vms.values()].map(v => v.subscription_id)); for (const [k, v] of subs) if (v._orphan || !used.has(k)) subs.delete(k); return send(res, 200, { ok: true }) } // remove as subscrições avulsas e as sem VM (ambiguidade entre suítes)
+  if (p === '/_templates' && req.method === 'POST') { tplSet = url.searchParams.get('set') === 'al10' ? 'al10' : 'default'; return send(res, 200, { tplSet }) }
   if (p === '/_stats') return send(res, 200, { ...stats, purchases: Object.fromEntries(purchases), whois: whois.length, vpsPurchases: Object.fromEntries(vpsPurchases) })
   if (p === '/_vps_pay' && req.method === 'POST') {
     const sub = url.searchParams.get('subscription'); const x = vpsPending.get(sub)
@@ -234,7 +263,7 @@ http.createServer(async (req, res) => {
   // do centro — bnk, fast, mum2… — nunca é o país; «de» e «us» são nomes técnicos de centros que NÃO são alemão/americano)
   if (req.method === 'GET' && p === '/api/vps/v1/data-centers' && dcSet === 'ten') { stats.reads++; return send(res, 200, TEN_DCS) }
   if (req.method === 'GET' && p === '/api/vps/v1/data-centers') { stats.reads++; return send(res, 200, [{ id: 19, name: 'fra', location: 'de', city: 'Frankfurt', continent: 'Europe' }, { id: 21, name: 'lis', location: 'pt', city: 'Lisboa', continent: 'Europe' }, { id: 17, name: 'bos', location: 'us', city: 'Boston', continent: 'North America' }]) }
-  if (req.method === 'GET' && p === '/api/vps/v1/templates') { stats.reads++; return send(res, 200, TEMPLATES) }
+  if (req.method === 'GET' && p === '/api/vps/v1/templates') { stats.reads++; return send(res, 200, templatesNow()) }
   if (req.method === 'GET' && p === '/api/vps/v1/virtual-machines') { stats.reads++; return send(res, 200, [...vms.values()].map(vmView)) }
   let vmm = p.match(/^\/api\/vps\/v1\/virtual-machines\/(\d+)$/)
   if (req.method === 'GET' && vmm) { stats.reads++; const vm = vms.get(Number(vmm[1])); return vm ? send(res, 200, vmView(vm)) : send(res, 404, { error: 'Virtual machine not found' }) }
@@ -244,7 +273,10 @@ http.createServer(async (req, res) => {
     if (!vm) return send(res, 404, { error: 'Virtual machine not found' })
     if (vm.state !== 'initial') return send(res, 422, { error: 'Virtual machine is already set up' })
     if (!b.template_id || !b.data_center_id) return send(res, 422, { error: 'The given data was invalid.' })
-    stats.vpsSetups++; vm.state = 'creating'; vm._readyAt = Date.now() + VPS_READY; vm.template = { id: b.template_id, name: `Template ${b.template_id}` }; vm.data_center_id = b.data_center_id
+    if (b.password && !STRICT_PW.test(b.password)) return send(res, 422, { error: 'The given data was invalid.', errors: { password: ['invalid'] } })
+    ;(stats.vpsSetupBodies ??= []).push({ vm: vm.id, template_id: b.template_id, data_center_id: b.data_center_id, hostname: b.hostname ?? null, ssh_keys: b.ssh_keys ?? [], install_monarx: !!b.install_monarx, hasPassword: !!b.password })
+    if (b.password) stats.vpsLastSetupPassword = b.password   // só o simulador de ensaio: permite ao teste confirmar que o cliente vê a MESMA senha
+    stats.vpsSetups++; vm.state = 'creating'; vm._readyAt = Date.now() + VPS_READY; vm.template = { id: b.template_id, name: `Template ${b.template_id}` }; vm.data_center_id = b.data_center_id; if (b.hostname) vm.hostname = b.hostname
     installAction(vm, b.template_id, vm._readyAt)
     return send(res, 200, vmView(vm))
   }
@@ -350,11 +382,19 @@ http.createServer(async (req, res) => {
     const b = await body(req); const found = vpsItem(String(b.item_id || ''))
     if (!found) return send(res, 422, { error: 'Invalid item_id.' })
     if (!b.setup?.template_id || !b.setup?.data_center_id) return send(res, 422, { error: 'setup.template_id and setup.data_center_id are required.' })
+    if (b.setup.password && !STRICT_PW.test(b.setup.password)) return send(res, 422, { error: 'The given data was invalid.', errors: { 'setup.password': ['invalid'] } })
     if (b.setup.password) stats.vpsPasswordSent = (stats.vpsPasswordSent ?? 0) + 1
     stats.vpsLastBody = b   // para o ensaio confirmar que só seguem o produto e os parâmetros necessários
     const sc = (String(b.item_id).match(/-ensaio-(\w+)-usd/) ?? [])[1]
     const sub = `Azz${(++seq).toString(36)}`
     const order = { id: ++seq, subscription_id: sub, status: 'completed', currency: 'USD', subtotal: found.pr.first_period_price ?? found.pr.price, total: found.pr.first_period_price ?? found.pr.price, created_at: now(), updated_at: now() }
+    if (nextPurchase) { // 500 DEPOIS de a Hostinger criar a subscrição (a VM ainda não aparece na API / aparece em «initial»)
+      const mode = nextPurchase; nextPurchase = null
+      subs.set(sub, { id: sub, name: found.it.name, status: 'active', billing_period: found.pr.period, billing_period_unit: found.pr.period_unit, currency_code: found.pr.currency, total_price: found.pr.first_period_price ?? found.pr.price, renewal_price: found.pr.price, is_auto_renewed: true, created_at: now(), expires_at: null, next_billing_at: new Date(Date.now() + 30 * 86400000).toISOString() })
+      stats.vpsPurchases500 = (stats.vpsPurchases500 ?? 0) + 1
+      if (mode === 'erro500vm') createVm(found.it, { ...b.setup, _item: found.pr.id }, sub, 'initial', true)
+      return send(res, 500, { message: 'Server error' })
+    }
     if (sc === 'recusa') return send(res, 422, { error: 'Payment method declined.' })
     if (sc === 'perdido') { await sleep(DELAY); return send(res, 504, { error: 'Gateway timeout' }) }
     if (sc === 'pagamento') { vpsPending.set(sub, { it: found.it, setup: b.setup }); vpsPurchases.set(b.setup.hostname, (vpsPurchases.get(b.setup.hostname) ?? 0) + 1); return send(res, 202, { id: order.id, subscription_id: sub, status: 'payment_initiated', message: 'Payment is being processed.' }) }

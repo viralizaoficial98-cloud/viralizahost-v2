@@ -247,7 +247,11 @@ export async function vpsRequestAction(adminId: string, id: string, action: stri
       await log(`Pedido ${r.reference}: aquisição AUTORIZADA${r.status === 'purchase_authorized' ? ' (nova tentativa)' : ''}`, 'activate')
       await db.query("UPDATE services SET provisioning_status = 'pending', provisioning_error = NULL WHERE id = ? AND provisioning_status IN ('manual_required','failed','pending')", [r.service_id])
       const { provisionService, refreshOrderActivation } = await import('@/lib/commerce/provisioning')
-      const out = await provisionService(r.service_id)
+      // «Autorizar aquisição» passa pelo mesmo caminho de «Iniciar ativação» (regista quem iniciou; compra única)
+      const { startVpsActivation, ActivationError } = await import('./activation')
+      let out
+      try { out = (await startVpsActivation(r.service_id, adminId, { confirm: true })).outcome }
+      catch (e) { if (e instanceof ActivationError && e.code === 'already_started') out = await provisionService(r.service_id); else throw e }
       await refreshOrderActivation(r.order_id).catch(() => {})
       return { ...(await vpsRequestDetail(id)), outcome: out }
     }

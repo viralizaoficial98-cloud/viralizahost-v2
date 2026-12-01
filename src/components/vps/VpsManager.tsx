@@ -88,6 +88,8 @@ export function VpsManager({ initial }: { initial: MyVps }) {
     } catch (e) { setMsg({ ok: false, text: (e as Error).message }); setBusy('') }
   }
 
+  const [reveal, setReveal] = useState<{ password: string; user: string; host: string | null } | null>(null)
+  const [revealing, setRevealing] = useState(false)
   const support = `/tickets?assunto=${encodeURIComponent(`VPS ${vps.plan} — ${vps.reference}`)}`
   const state = live?.state ?? vps.power
   const working = !!busy || !!live?.busy
@@ -104,6 +106,26 @@ export function VpsManager({ initial }: { initial: MyVps }) {
       </div>
 
       {msg && <p role={msg.ok ? 'status' : 'alert'} data-testid="vps-msg" className={`p-3 rounded-xl text-sm ${msg.ok ? 'bg-green-50 text-green-800 border border-green-200' : 'bg-red-50 text-red-700 border border-red-200'}`}>{msg.text}</p>}
+
+      {(vps.credentials?.available || reveal) && (
+        <div className="rounded-2xl border-2 border-[#F5B700] bg-[#FFF8E1] p-4 text-sm" role="status" data-testid="vps-credentials">
+          <p className="font-black text-[#0B0B0D] flex items-center gap-2"><KeyRound size={16} /> As credenciais iniciais do seu VPS estão prontas</p>
+          <p className="text-[#334155] mt-1">A senha root definida para o seu servidor é mostrada <strong>uma única vez</strong> (depois é apagada). Copie-a já para um gestor de senhas e altere-a após o primeiro acesso. Nunca enviamos senhas por e-mail.</p>
+          {reveal ? (
+            <div className="mt-3 space-y-1" data-testid="vps-credentials-value">
+              <p>Utilizador: <span className="font-mono font-bold">{reveal.user}</span>{reveal.host ? <> · Servidor: <span className="font-mono font-bold">{reveal.host}</span></> : null}</p>
+              <p>Senha: <span className="font-mono font-bold break-all select-all" data-testid="vps-credentials-password">{reveal.password}</span></p>
+              <button type="button" className={`${btn} border-[#CBD5E1] bg-white mt-1`} onClick={() => navigator.clipboard?.writeText(reveal.password).catch(() => {})}><Copy size={14} /> Copiar senha</button>
+              <p className="text-xs text-[#92400E]">Já não será possível ver esta senha novamente. Se a perder, defina uma nova em «Acesso inicial seguro».</p>
+            </div>
+          ) : (
+            <button type="button" className={`${btn} border-[#0B0B0D] bg-[#0B0B0D] text-white mt-3`} disabled={revealing} data-testid="vps-credentials-reveal" onClick={async () => {
+              setRevealing(true); setMsg(null)
+              try { const j = await call(vps.id, { action: 'reveal_access' }); setReveal(j); load() } catch (e) { setMsg({ ok: false, text: (e as Error).message }) } finally { setRevealing(false) }
+            }}>{revealing ? <Loader2 size={14} className="animate-spin" /> : <Eye size={14} />} Mostrar a senha (uma vez)</button>
+          )}
+        </div>
+      )}
 
       {vps.accessPending && vps.manageable && (
         <div className="rounded-2xl border-2 border-[#F5B700] bg-[#FFF8E1] p-4 text-sm" role="status" data-testid="vps-access-pending">

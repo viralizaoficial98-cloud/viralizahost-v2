@@ -1,10 +1,12 @@
 'use client'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Boxes, Bot, Briefcase, Check, Code2, Cpu, Database, HardDrive, KeyRound, LayoutPanelLeft, Loader2, MemoryStick, Package, Search, Server, ShieldCheck, Workflow } from 'lucide-react'
 import { useLocale } from '@/hooks/useLocale'
 import { convertFromAOA } from '@/lib/currency'
+import { useCartHydrated } from '@/components/checkout/shared'
+import { flushCart } from '@/store/cartSync'
 import { useCart } from '@/store/cartStore'
 import { CountryFlag } from '@/components/ui/CountryFlag'
 
@@ -32,6 +34,7 @@ export function VpsConfigurator({ plans, addons, mode, isAdmin, loggedIn, initia
   const [opts, setOpts] = useState<{ locations: { id: string; label: string; country?: string | null }[]; images: any[] } | null>(null)
   const [image, setImage] = useState(''), [location, setLocation] = useState(''), [hostname, setHostname] = useState(''), [sshKey, setSshKey] = useState(''), [chosen, setChosen] = useState<string[]>([])
   const [q, setQ] = useState(''), [group, setGroup] = useState(''), [notes, setNotes] = useState('')
+  const restored = useRef(false)
   const [quote, setQuote] = useState<any>(null), [busy, setBusy] = useState(false), [err, setErr] = useState(''), [done, setDone] = useState<{ reference: string } | null>(null)
   const appMissing = useMemo(() => {
     if (!initial.app || !opts) return false
@@ -40,6 +43,24 @@ export function VpsConfigurator({ plans, addons, mode, isAdmin, loggedIn, initia
     return !opts.images.some(i => `${i.name} ${i.label}`.toLowerCase().replace(/[^a-z0-9]/g, '').includes(k))
   }, [initial.app, opts])
 
+  // Regressar do checkout/carrinho: repõe as escolhas já feitas para este plano (a configuração nunca se perde)
+  const hydrated = useCartHydrated()
+  useEffect(() => {
+    if (!hydrated || restored.current || !plan) return
+    const l = useCart.getState().lines.find(x => x.type === 'product' && x.slug === plan) as { cycle?: string; options?: { location?: string | { id: string } | null; image?: string | { id: string } | null; hostname?: string | null; sshKey?: string | null; addons?: (string | { id: string })[] } } | undefined
+    if (!l?.options) return
+    restored.current = true
+    const o = l.options
+    /* eslint-disable react-hooks/set-state-in-effect -- repõe o estado guardado no carrinho (uma vez, depois de hidratar) */
+    if (l.cycle && p?.cycles.some(c => c.cycle === l.cycle)) setCycle(l.cycle)
+    const idOf = (v: unknown) => (v && typeof v === 'object' ? (v as { id?: string }).id : v) as string | undefined
+    if (idOf(o.image)) setImage(String(idOf(o.image)))
+    if (idOf(o.location)) setLocation(String(idOf(o.location)))
+    if (o.hostname) setHostname(o.hostname)
+    if (o.sshKey) setSshKey(o.sshKey)
+    if (o.addons?.length) setChosen(o.addons.map(a => String(idOf(a))))
+    /* eslint-enable react-hooks/set-state-in-effect */
+  }, [hydrated, plan, p])
   // Opções publicadas e compatíveis com o plano (sem preços no navegador: a licença vem do servidor na cotação)
   useEffect(() => {
     if (!plan) return
@@ -62,7 +83,7 @@ export function VpsConfigurator({ plans, addons, mode, isAdmin, loggedIn, initia
   const img = opts?.images.find(i => i.id === image)
   const locs = (opts?.locations ?? []).filter(l => !img?.locations?.length || img.locations.includes(l.id))
   // eslint-disable-next-line react-hooks/set-state-in-effect -- carregamento/sincronização com o servidor
-  useEffect(() => { if (location && !locs.some(l => l.id === location)) setLocation(locs[0]?.id ?? '') }, [image]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (opts && location && !locs.some(l => l.id === location)) setLocation(locs[0]?.id ?? '') }, [image, opts]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Preço actualizado (servidor)
   const payload = useMemo(() => ({ plan, cycle, options: { location, image, hostname: hostname.trim() || undefined, sshKey: sshKey.trim() || undefined, addons: chosen } }), [plan, cycle, location, image, hostname, sshKey, chosen])
@@ -88,7 +109,9 @@ export function VpsConfigurator({ plans, addons, mode, isAdmin, loggedIn, initia
     try {
       if (mode === 'automatic' && !initial.upgrade) {
         setPurchase(`vps-cfg-${plan}`, [{ type: 'product', slug: plan, cycle: cycle as never, quantity: 1, options: payload.options }])
-        router.push('/carrinho'); return
+        // Abre o checkout (o servidor decide o passo: conta → dados → pagamento) com o resumo, o total e o método de pagamento
+        await flushCart()   // o servidor decide o passo a partir do carrinho guardado: grava-o antes de abrir o checkout
+        router.push('/carrinho/finalizar'); return
       }
       const r = await fetch('/api/vps/requests', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...payload, notes, upgradeServiceId: initial.upgrade || undefined }) })
       const j = await r.json().catch(() => ({}))

@@ -8,6 +8,8 @@ import { applySuggested, cloudOverview, planFinance, savePlanExtras, serviceFina
 import { countryOf } from '@/lib/vps/country'
 import { loadVpsSettings, saveVpsSettings, VpsConfigError, vpsClient } from '@/lib/vps/settings'
 import { reconcileOpenVps } from '@/lib/vps/provisioning'
+import { readDivergence } from '@/lib/vps/activation'
+import { vpsStage } from '@/lib/vps/stages'
 import { INSTALL_GROUPS } from '@/lib/vps/install-shared'
 
 export const dynamic = 'force-dynamic'
@@ -67,13 +69,15 @@ export async function GET(req: NextRequest) {
       case 'datacenters': { const s = await loadVpsSettings(); return NextResponse.json({ locations: s.locations.map(l => ({ ...l, country: countryOf(l) })) }, ns) }
       case 'provisioning': {
         const [ops] = await getPool().query(`SELECT v.id, v.service_id, v.status, v.mode, v.item_id, v.expected_cost_minor, v.cost_limit_minor, v.currency, v.provider_vm_id, v.provider_status, v.ipv4,
-            v.message, v.attempts, v.access_method, v.access_configured_at, v.updated_at, s.service_name, s.provisioning_status, s.provisioning_error, o.order_number, pr.email, r.reference request_ref
+            v.message, v.attempts, v.access_method, v.access_configured_at, v.updated_at, v.started_at, v.setup_status, v.provider_subscription_id, v.divergence, v.plan_check, s.service_name, s.provisioning_status, s.provisioning_error, o.order_number, o.payment_status, pr.email, r.reference request_ref
           FROM vps_provider_orders v JOIN services s ON s.id = v.service_id LEFT JOIN orders o ON o.id = s.order_id LEFT JOIN profiles pr ON pr.id = s.profile_id
           LEFT JOIN vps_requests r ON r.service_id = v.service_id ORDER BY v.updated_at DESC LIMIT 100`) as any
         const [pending] = await getPool().query(`SELECT s.id service_id, s.service_name, s.provisioning_status, s.provisioning_error, o.order_number, pr.email FROM services s JOIN products p ON p.id = s.product_id
           JOIN orders o ON o.id = s.order_id JOIN profiles pr ON pr.id = s.profile_id LEFT JOIN vps_provider_orders v ON v.service_id = s.id
           WHERE p.category = 'vps' AND o.payment_status = 'paid' AND s.status <> 'cancelled' AND s.provisioning_status IN ('pending','manual_required','failed') AND v.id IS NULL ORDER BY s.created_at DESC LIMIT 50`) as any
-        return NextResponse.json({ ops, pending }, ns)
+        const stagedOps = (ops as any[]).map(o => { let div = null; try { div = readDivergence(o).pending } catch { /* sem divergência */ } let pc = null; try { pc = typeof o.plan_check === 'string' ? JSON.parse(o.plan_check) : o.plan_check } catch { /* sem verificação */ }
+          return { ...o, divergence: undefined, plan_check: undefined, stage: vpsStage({ paymentStatus: o.payment_status, serviceActive: o.provisioning_status === 'active', op: { status: o.status, started_at: o.started_at ? String(o.started_at) : null, provider_vm_id: o.provider_vm_id, provider_subscription_id: o.provider_subscription_id, provider_status: o.provider_status, setup_status: o.setup_status, plan_check_failed: !!pc && !pc.ok }, divergencePending: !!div }) } })
+        return NextResponse.json({ ops: stagedOps, pending }, ns)
       }
       case 'finance': return NextResponse.json({ ...(await planFinance()), services: await serviceFinance() }, ns)
       case 'settings': return NextResponse.json({ cloud: await loadCloudSettings(), modes: VPS_MODE_LABEL, livePurchasesEnv: process.env.VPS_LIVE_PURCHASES === '1' }, ns)

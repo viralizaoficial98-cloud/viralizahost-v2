@@ -102,7 +102,8 @@ const hideChrome = p => p.addStyleTag({ content: 'header, [class*=sticky], [clas
     const r = await placeOrder(s, [line(slug, options, cycle)], q?.quote?.total)
     return { id: r.json?.order?.id, quote: q?.quote, status: r.status }
   }
-  const buyAndApprove = async (s, slug, options, cycle) => { const o = await buy(s, slug, options, cycle); const a = await adminAct({ action: 'approve', orderId: o.id }); return { ...o, approve: a.json } }
+  const activate = async orderId => { const sv = await one("SELECT id FROM services WHERE order_id = ? AND service_type = 'vps'", [orderId]); return adminAct({ action: 'vps_start_activation', serviceId: sv.id, confirm: true }) }
+  const buyAndApprove = async (s, slug, options, cycle) => { const o = await buy(s, slug, options, cycle); const a = await adminAct({ action: 'approve', orderId: o.id }); await activate(o.id); return { ...o, approve: a.json } }
   const reconcileUntil = async (svcId, want = 'active', tries = 14) => { let r; for (let i = 0; i < tries; i++) { r = await adminAct({ action: 'vps_reconcile', serviceId: svcId }); if (r.json?.result?.status === want) return r.json.result; await sleep(1000) } return r?.json?.result ?? null }
   const settings = async () => (await adm.req(INT)).json.settings
   const setImages = async (patch, extra = {}) => {
@@ -286,6 +287,7 @@ const hideChrome = p => p.addStyleTag({ content: 'header, [class*=sticky], [clas
     await ctx.close()
     const s0 = await mockStats()
     await adminAct({ action: 'approve', orderId: orderMain })
+    await activate(orderMain)
     svMain = await svcOf(orderMain)
     ok((await mockStats()).vpsPurchaseCalls - s0.vpsPurchaseCalls === 1 && String(JSON.parse(svMain.request).setup.template_id) === CPANEL, 'pagamento validado → uma compra com o template cPanel')
     list = (await c2.req('/api/client/vps')).json.items
@@ -426,6 +428,7 @@ const hideChrome = p => p.addStyleTag({ content: 'header, [class*=sticky], [clas
     await p.getByTestId('choose-confirm').click()
     await waitMsg(p, /Instalação escolhida/, 15000)
     await ctx.close()
+    await activate(later.id)   // validar o pagamento e escolher não compra: «Iniciar ativação» é a acção da equipa
     svL = await svcOf(later.id)
     ok((await mockStats()).vpsPurchaseCalls - s8.vpsPurchaseCalls === 1 && String(JSON.parse(svL.request).setup.template_id) === DEB, 'escolha feita → compra única com Debian 12')
     r = await clientAct(c1, svL.id, { action: 'choose_install', image: UBU })
@@ -463,6 +466,7 @@ const hideChrome = p => p.addStyleTag({ content: 'header, [class*=sticky], [clas
     let svS = await svcOf(slow.id)
     ok(['unknown', 'submitted', 'active'].includes(svS.op), `resposta inconclusiva registada (${svS.op}) — não repete a compra`)
     await adminAct({ action: 'approve', orderId: slow.id })
+    await activate(slow.id)
     await sleep(4500)
     const fin = await reconcileUntil(svS.id)
     svS = await svcOf(slow.id)
