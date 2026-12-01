@@ -140,3 +140,18 @@ Situação conhecida: foi enviado o item `hostingercombr-vps-kvm2-brl-1y`, a Hos
 - HTTP 202 significa «pagamento em processamento».
 - A senha gerada não é devolvida: por isso a senha inicial é definida pela ViralizaHost e entregue pelo mecanismo cifrado.
 - Uma subscrição pode existir sem uma VM utilizável durante algum tempo. O estado é mostrado e permite nova consulta.
+
+## 9. Capturas
+
+Em `docs/capturas/vps-venda-entrega/`:
+
+- `checkout-00-configurador.png`, `checkout-01-pagamento.png`: configurador e checkout, com resumo, total e método de pagamento.
+- `admin-01-encomenda-pronta-para-ativacao.png`, `admin-02-iniciar-ativacao.png`, `admin-03-encomenda-ativa.png`, `admin-04-tarefas-vps.png`: encomenda no painel.
+- `cliente-01-vps-credenciais.png`: Área do Cliente, com as credenciais mostradas uma só vez.
+
+## 10. Regressão completa (`run-all.sh`, simulador)
+
+Todas as suítes passam, exceto:
+
+- `purchase-flows-e2e.cjs`, passo 8 («VPS sem domínio»): procura `#planos a[href^="/comprar/vps-"]`, mas o botão do plano abre o configurador Cloud VPS desde uma missão anterior. `src/app/servidor-vps` não foi alterado por este PR, por isso a falha não vem desta alteração. Fica por adaptar, fora do âmbito.
+- `hostinger-activation-e2e.cjs` falhou uma vez na corrida completa e passou 23/23 ao repetir isoladamente. É o registrador de domínios, sem relação com VPS.
