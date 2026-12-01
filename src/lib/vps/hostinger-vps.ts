@@ -128,6 +128,17 @@ export function hostingerVpsClient({ token, baseUrl = HOSTINGER_API, timeoutMs =
       const j = await read(`/api/vps/v1/virtual-machines/${encodeURIComponent(String(id))}/ssh-keys`)
       return list<any>(j).map(k => (typeof k === 'string' ? k : k?.key ?? k?.public_key ?? '')).filter(Boolean)
     },
+    /** Docker Manager: projetos Docker Compose da VM (leitura). Lança erro se a VM/plano não o suportar. */
+    async docker(id: number | string): Promise<{ name: string; status?: string; containers?: { name?: string; image?: string; status?: string }[] }[]> {
+      return list<any>(await read(`/api/vps/v1/virtual-machines/${encodeURIComponent(String(id))}/docker`))
+    },
+    /** Sonda de suporte (só leitura): o recurso existe para esta VM/plano? 'yes' | 'no' (404/403/422) | 'unknown' (erro de rede/5xx). */
+    async supports(path: string): Promise<'yes' | 'no' | 'unknown'> {
+      let r
+      try { r = await call('GET', path) } catch { return 'unknown' }
+      if (r.status >= 200 && r.status < 300) return 'yes'
+      return r.status === 404 || r.status === 403 || r.status === 422 || r.status === 405 ? 'no' : 'unknown'
+    },
     /** Subscrições da conta (custos, renovação automática, próxima cobrança) — leitura. */
     async subscriptions(): Promise<Subscription[]> { return list<Subscription>(await read('/api/billing/v1/subscriptions')) },
     /** Métricas (CPU %, RAM/disco/tráfego em bytes, uptime em ms) entre duas datas (YYYY-MM-DD). */
@@ -151,13 +162,17 @@ export function hostingerVpsClient({ token, baseUrl = HOSTINGER_API, timeoutMs =
      * Operações sem custo para o cliente (as destrutivas exigem confirmação no módulo que as chama):
      * backups (restaurar), snapshot (criar/restaurar/apagar), firewall (criar/regra/activar/desactivar/sincronizar), hostname.
      */
-    async op(kind: 'backup-restore' | 'snapshot-create' | 'snapshot-restore' | 'snapshot-delete' | 'hostname-set' | 'firewall-create' | 'firewall-rule-add' | 'firewall-rule-delete' | 'firewall-activate' | 'firewall-deactivate' | 'firewall-sync',
-      a: { vm?: number | string; backup?: number | string; firewall?: number | string; rule?: number | string; body?: Record<string, unknown> }): Promise<{ ok: true; data: any } | { ok: false; status: number; message: string }> {
+    async op(kind: 'backup-restore' | 'snapshot-create' | 'snapshot-restore' | 'snapshot-delete' | 'hostname-set' | 'firewall-create' | 'firewall-rule-add' | 'firewall-rule-delete' | 'firewall-activate' | 'firewall-deactivate' | 'firewall-sync' | 'hostname-reset' | 'ptr-set' | 'ptr-delete' | 'nameservers-set' | 'docker-start' | 'docker-stop' | 'docker-restart' | 'docker-down',
+      a: { vm?: number | string; backup?: number | string; firewall?: number | string; rule?: number | string; ip?: number | string; project?: string; body?: Record<string, unknown> }): Promise<{ ok: true; data: any } | { ok: false; status: number; message: string }> {
       const vm = `/api/vps/v1/virtual-machines/${encodeURIComponent(String(a.vm ?? ''))}`, fw = `/api/vps/v1/firewall/${encodeURIComponent(String(a.firewall ?? ''))}`
       const map: Record<string, [string, string]> = {
         'backup-restore': ['POST', `${vm}/backups/${encodeURIComponent(String(a.backup ?? ''))}/restore`],
         'snapshot-create': ['POST', `${vm}/snapshot`], 'snapshot-restore': ['POST', `${vm}/snapshot/restore`], 'snapshot-delete': ['DELETE', `${vm}/snapshot`],
-        'hostname-set': ['PUT', `${vm}/hostname`],
+        'hostname-set': ['PUT', `${vm}/hostname`], 'hostname-reset': ['DELETE', `${vm}/hostname`],
+        'ptr-set': ['POST', `${vm}/ptr/${encodeURIComponent(String(a.ip ?? ''))}`], 'ptr-delete': ['DELETE', `${vm}/ptr/${encodeURIComponent(String(a.ip ?? ''))}`],
+        'nameservers-set': ['PUT', `${vm}/nameservers`],
+        'docker-start': ['POST', `${vm}/docker/${encodeURIComponent(String(a.project ?? ''))}/start`], 'docker-stop': ['POST', `${vm}/docker/${encodeURIComponent(String(a.project ?? ''))}/stop`],
+        'docker-restart': ['POST', `${vm}/docker/${encodeURIComponent(String(a.project ?? ''))}/restart`], 'docker-down': ['DELETE', `${vm}/docker/${encodeURIComponent(String(a.project ?? ''))}/down`],
         'firewall-create': ['POST', '/api/vps/v1/firewall'], 'firewall-rule-add': ['POST', `${fw}/rules`], 'firewall-rule-delete': ['DELETE', `${fw}/rules/${encodeURIComponent(String(a.rule ?? ''))}`],
         'firewall-activate': ['POST', `${fw}/activate/${encodeURIComponent(String(a.vm ?? ''))}`], 'firewall-deactivate': ['POST', `${fw}/deactivate/${encodeURIComponent(String(a.vm ?? ''))}`],
         'firewall-sync': ['POST', `${fw}/sync/${encodeURIComponent(String(a.vm ?? ''))}`],

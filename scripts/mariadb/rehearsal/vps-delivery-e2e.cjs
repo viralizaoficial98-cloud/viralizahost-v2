@@ -218,7 +218,7 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
 
     // ── 3. HTTP 500 após criar a subscrição ──
     console.log('\n3. HTTP 500 depois de a Hostinger criar a subscrição')
-    await fetch(`${MOCK}/_subs_clear`, { method: 'POST' }); await mockPost('/_next?mode=erro500vm'); // (rota do simulador sem autenticação)
+    await fetch(`${MOCK}/_subs_clear?all=1`, { method: 'POST' }); await mockPost('/_next?mode=erro500vm'); // (rota do simulador sem autenticação)
     const o3 = await newOrder(c1, p1.slug); made.push(o3.id); await approve(o3.id); let s3 = await svcOf(o3.id)
     const n3 = await buys()
     rr = await start(s3); s3 = await svcOf(o3.id)
@@ -233,7 +233,7 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
 
     // ── 4. 500 com subscrição mas sem VM ──
     console.log('\n4. HTTP 500, subscrição sem VM utilizável → «Concluir configuração»')
-    await fetch(`${MOCK}/_subs_clear`, { method: 'POST' }); await mockPost('/_next?mode=erro500')
+    await fetch(`${MOCK}/_subs_clear?all=1`, { method: 'POST' }); await mockPost('/_next?mode=erro500')
     const o4 = await newOrder(c2, p1.slug); made.push(o4.id); await approve(o4.id); let s4 = await svcOf(o4.id)
     const n4 = await buys()
     await start(s4); s4 = await svcOf(o4.id)
@@ -378,7 +378,7 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
       const optR = JSON.parse((await one('SELECT options FROM order_items WHERE order_id = ?', [oR])).options)
       ok(optR.plan?.name === 'VPS NVMe 4' && optR.plan.providerItemId === sku && optR.location.id === '307' && /Campinas/.test(optR.location.label) && optR.image.id === '1230' && /AlmaLinux 9/.test(optR.image.label), `encomenda guarda: ${optR.plan?.name} · ${optR.plan?.providerItemId} · ${optR.location.label} · ${optR.image.label}`)
       // Simula o caso real: a Hostinger cria a subscrição e responde HTTP 500 (sem VM na API)
-      await fetch(`${MOCK}/_subs_clear`, { method: 'POST' }); await mockPost('/_next?mode=erro500')
+      await fetch(`${MOCK}/_subs_clear?all=1`, { method: 'POST' }); await mockPost('/_next?mode=erro500')
       const nR = await buys()
       rr = await start(sR); sR = await svcOf(oR)
       ok((await buys()) - nR === 1 && String((await mockStats()).vpsPurchases500 ?? 0) !== '0', 'passou a verificação do mapeamento (nome «NVMe 4» ≠ «KVM 2» não bloqueia) e a compra foi tentada uma vez; HTTP 500')
@@ -402,7 +402,7 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
       ok((await buys()) - nR === 1, 'em todo o caso real: uma só compra (nenhuma nova)')
       await mockPost('/_templates?set=default'); await waitActive(sR.id)
       // Variante com AlmaLinux 9 disponível: configura exatamente o pedido, sem divergência
-      await fetch(`${MOCK}/_subs_clear`, { method: 'POST' })
+      await fetch(`${MOCK}/_subs_clear?all=1`, { method: 'POST' })
       const lineR2 = { ...vpsLine(pN.slug, { location: '307', image: '1230' }), cycle: '1year' }
       const qR2 = await quote(c1, [lineR2]); const oR2 = (await placeOrder(c1, [lineR2], qR2?.quote?.total)).json?.order?.id; made.push(oR2); await approve(oR2)
       let s2R = await svcOf(oR2)
@@ -433,7 +433,7 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
   } catch (e) {
     ok(false, 'execução', e.stack)
   } finally {
-    await fetch(`${MOCK}/_templates?set=default`, { method: 'POST' }).catch(() => {}); await fetch(`${MOCK}/_dcs?set=default`, { method: 'POST' }).catch(() => {}); await fetch(`${MOCK}/_next?mode=ok`, { method: 'POST' }).catch(() => {}); await fetch(`${MOCK}/_subs_clear`, { method: 'POST' }).catch(() => {})
+    await fetch(`${MOCK}/_templates?set=default`, { method: 'POST' }).catch(() => {}); await fetch(`${MOCK}/_dcs?set=default`, { method: 'POST' }).catch(() => {}); await fetch(`${MOCK}/_next?mode=ok`, { method: 'POST' }).catch(() => {}); await fetch(`${MOCK}/_subs_clear?all=1`, { method: 'POST' }).catch(() => {})
     await db.query("UPDATE vps_provider_settings SET options = JSON_SET(COALESCE(options, '{}'), '$.commercialMode', ?) WHERE id = 1", [cvModeBefore ?? 'request_only']).catch(() => {})
     try {
       await db.beginTransaction()

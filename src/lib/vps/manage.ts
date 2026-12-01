@@ -2,7 +2,7 @@ import 'server-only'
 import { vpsStage, VPS_STAGE_CLIENT, type VpsStage } from './stages'
 import { accessSecretInfo, revealAccessSecret, readDivergence } from './activation'
 import { getPool } from '@/lib/db/pool'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { imageRow, publicVpsOptions, vpsClient } from './settings'
 import { ACTION_PENDING, type VpsAction } from './hostinger-vps'
 import { VPS_CLIENT_STATE, accessUrlFor, fitsLocation, vpsClientState, type VpsClientState } from './install-shared'
@@ -97,6 +97,10 @@ async function managed(profileId: string, serviceId: string) {
   if (!v.manageable || !r.provider_vm_id) throw new VpsManageError('A gestão deste VPS não está disponível no portal: peça suporte com a referência indicada.', 409)
   // Infraestrutura protegida: nenhuma operação (mesmo que, por erro, estivesse associada a um cliente)
   await assertVmNotProtected(r.provider_vm_id).catch(e => { throw new VpsManageError(e.message, 403) })
+  // A VM tem de pertencer a ESTE serviço: nunca uma VM interna nem uma ligada a outro serviço/cliente (defesa em profundidade)
+  const [[claim]] = await getPool().query("SELECT 1 x FROM vps_instances WHERE provider_vm_id = ? AND (is_internal = 1 OR (link_status = 'linked' AND service_id IS NOT NULL AND service_id <> ?)) LIMIT 1", [String(r.provider_vm_id), serviceId]).catch(() => [[null]]) as any
+  const [[other]] = await getPool().query('SELECT 1 x FROM vps_provider_orders WHERE provider_vm_id = ? AND service_id <> ? LIMIT 1', [String(r.provider_vm_id), serviceId]).catch(() => [[null]]) as any
+  if (claim || other) throw new VpsManageError('Este VPS não está associado à sua conta de forma exclusiva: peça suporte.', 403)
   if (!(await loadCloudSettings()).operations.clientManagement) throw new VpsManageError('A gestão pelo portal está temporariamente desactivada. Peça suporte.', 503)
   const cl = await vpsClient('read')
   if ('error' in cl) throw new VpsManageError('Gestão temporariamente indisponível. Tente mais tarde ou peça suporte.', 503)
@@ -162,6 +166,11 @@ export async function setRootPassword(profileId: string, serviceId: string, pass
   return { action: res.action }
 }
 
+/** Impressão digital SHA256 de uma chave pública OpenSSH (o corpo em base64 é a própria chave pública: não é segredo). */
+export function sshFingerprint(key: string): string {
+  const body = String(key).trim().split(/\s+/)[1] ?? ''
+  try { return `SHA256:${createHash('sha256').update(Buffer.from(body, 'base64')).digest('base64').replace(/=+$/, '')}` } catch { return 'SHA256:?' }
+}
 const SSH_KEY = /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com) [A-Za-z0-9+/]{40,}={0,3}(?: [^\r\n]{0,200})?$/
 export async function addSshKey(profileId: string, serviceId: string, key: unknown) {
   const k = String(key ?? '').trim().replace(/\s+/g, ' ')
@@ -169,7 +178,7 @@ export async function addSshKey(profileId: string, serviceId: string, key: unkno
   const { r, client, vmId } = await managed(profileId, serviceId)
   const res = await client.manage(vmId, 'ssh-keys-add', { keys: [k] })
   if (!res.ok) throw new VpsManageError(`Não foi possível adicionar a chave (${res.message}).`, 502)
-  await audit(r, 'client_ssh_key', `chave SSH ${k.split(' ')[0]} adicionada (${k.slice(-24)})`, profileId)
+  await audit(r, 'client_ssh_key', `chave SSH ${k.split(' ')[0]} adicionada (${sshFingerprint(k)})`, profileId)
   await getPool().query("UPDATE vps_provider_orders SET access_method = COALESCE(access_method, 'ssh_key'), access_configured_at = COALESCE(access_configured_at, CURRENT_TIMESTAMP(6)) WHERE id = ?", [r.op_id])
   return { action: res.action }
 }
@@ -241,7 +250,7 @@ export async function vpsDetails(profileId: string, serviceId: string) {
   if (!vm) throw new VpsManageError('Não foi possível consultar o VPS agora.', 503)
   const [hist] = await getPool().query(`SELECT event, detail, created_at FROM vps_provider_events WHERE provider_order_id = ? AND event IN
     ('vm_running','manual_link','import_link','manual_delivery','hostname_set','client_start','client_stop','client_restart','client_root_password','client_ssh_key','client_reinstall',
-     'client_backup_restore','client_snapshot_create','client_snapshot_restore','client_snapshot_delete','client_firewall','client_choose_install') ORDER BY created_at DESC LIMIT 30`, [r.op_id]) as any
+     'client_ssh_key_remove','client_dns','client_docker','client_backup_restore','client_snapshot_create','client_snapshot_restore','client_snapshot_delete','client_firewall','client_choose_install') ORDER BY created_at DESC LIMIT 30`, [r.op_id]) as any
   const o = json(r.options) ?? {}
   return {
     cpus: vm.cpus ?? null, memoryMb: vm.memory ?? null, diskMb: vm.disk ?? null, bandwidthMb: vm.bandwidth ?? null,
@@ -336,4 +345,146 @@ export async function vpsFirewallOp(profileId: string, serviceId: string, input:
   if (!res.ok) throw new VpsManageError(`A Hostinger não aceitou a operação (${res.message}).`, 502)
   await audit(r, 'client_firewall', `firewall: ${op}`, profileId)
   return vpsFirewall(profileId, serviceId)
+}
+
+// ── Acesso ao VPS: IP, utilizador, comando SSH e chaves públicas (origem + remoção) ──
+type KeyOrigin = 'client' | 'order' | 'team' | 'provider'
+/** Chave pública SSH de root da VM, com a origem: «client» (adicionada no portal), «order» (do pedido), «team» (equipa ViralizaHost) ou «provider» (gerida pelo fornecedor / fora do portal). */
+async function classifyKeys(r: any, client: any, vmId: string) {
+  const raw: string[] = await client.sshKeys(vmId).catch(() => null)
+  if (!raw) throw new VpsManageError('Não foi possível ler as chaves SSH agora. Tente mais tarde.', 503)
+  const [ev] = await getPool().query("SELECT detail FROM vps_provider_events WHERE provider_order_id = ? AND event = 'client_ssh_key'", [r.op_id]) as any
+  const clientFp = new Set<string>(); for (const e of ev as any[]) { const m = String(e.detail ?? '').match(/SHA256:[A-Za-z0-9+/]+/); if (m) clientFp.add(m[0]) }
+  const o = json(r.options) ?? {}, orderFp = o.sshKey ? sshFingerprint(String(o.sshKey)) : null
+  const teamFp = new Set<string>(((json(r.request)?.setup?.ssh_keys ?? []) as string[]).map(sshFingerprint))
+  return raw.map(k => {
+    const [type, , ...c] = k.trim().split(/\s+/), fingerprint = sshFingerprint(k)
+    const origin: KeyOrigin = clientFp.has(fingerprint) ? 'client' : orderFp === fingerprint ? 'order' : teamFp.has(fingerprint) ? 'team' : 'provider'
+    return { key: k.trim(), type, fingerprint, comment: c.join(' ') || null, origin, removable: origin === 'client' || origin === 'order' }
+  })
+}
+export async function vpsAccess(profileId: string, serviceId: string) {
+  const { r, v, client, vmId } = await managed(profileId, serviceId)
+  const keys = await classifyKeys(r, client, vmId)
+  return {
+    host: v.ip, user: v.sshUser, port: 22, hostname: v.hostname, sshCommand: v.ip ? `ssh ${v.sshUser}@${v.ip}` : null,
+    passwordSet: v.accessMethod === 'password', accessMethod: v.accessMethod, accessUrl: v.accessUrl,
+    // O servidor não devolve a chave da máquina (host key): a primeira ligação mostra a impressão digital; ver o guia
+    keys: keys.map(({ key: _k, ...k }) => k), // eslint-disable-line @typescript-eslint/no-unused-vars -- a chave completa não sai do servidor
+    // Nenhuma sessão, token ou credencial da conta Hostinger chega ao navegador; a Hostinger não oferece consola web por API
+    console: { available: false, reason: 'A API da Hostinger não disponibiliza consola web para VPS. Use o comando SSH acima.' },
+  }
+}
+/** Remove uma chave pública SSH desta VM (só as adicionadas pelo cliente ou no pedido; as da equipa e do fornecedor ficam protegidas). */
+export async function removeSshKey(profileId: string, serviceId: string, input: { fingerprint?: unknown; confirmText?: unknown }) {
+  confirm(input.confirmText, 'REMOVER')
+  const fpIn = String(input.fingerprint ?? '')
+  if (!/^SHA256:[A-Za-z0-9+/]{20,60}$/.test(fpIn)) throw new VpsManageError('Chave inválida.', 422)
+  const { r, client, vmId } = await managed(profileId, serviceId)
+  await busyGuard(client, vmId)
+  const keys = await classifyKeys(r, client, vmId)
+  const k = keys.find(x => x.fingerprint === fpIn)
+  if (!k) throw new VpsManageError('Essa chave não existe neste VPS.', 404) // só chaves DESTA VM
+  if (!k.removable) throw new VpsManageError(k.origin === 'team' ? 'Esta chave é da equipa ViralizaHost (suporte e entrega) e não pode ser removida no portal. Peça suporte se precisar de a retirar.' : 'Esta chave é gerida pelo fornecedor e não pode ser removida no portal.', 403)
+  const res = await client.manage(vmId, 'ssh-keys-remove', { keys: [k.key] })
+  if (!res.ok) throw new VpsManageError(`Não foi possível remover a chave (${res.message}).`, 502)
+  await audit(r, 'client_ssh_key_remove', `chave SSH ${k.type} removida (${k.fingerprint})`, profileId)
+  return { action: res.action, remaining: keys.length - 1, lockoutRisk: keys.length - 1 === 0 && r.access_method !== 'password' }
+}
+
+// ── Capacidades reais: cada ação só é oferecida se a API e o plano a suportam (sondas só de leitura, 60 s em cache) ──
+export interface Capability { available: boolean; reason: string | null }
+const capCache = new Map<string, { at: number; v: Record<string, Capability> }>()
+export async function vpsCapabilities(profileId: string, serviceId: string) {
+  const { r, client, vmId } = await managed(profileId, serviceId)
+  const hit = capCache.get(vmId); if (hit && Date.now() - hit.at < 60_000) return { capabilities: hit.v }
+  const vm = `/api/vps/v1/virtual-machines/${encodeURIComponent(vmId)}`
+  const yes = (): Capability => ({ available: true, reason: null })
+  const verdict = (x: 'yes' | 'no' | 'unknown', no: string): Capability => x === 'yes' ? yes() : { available: false, reason: x === 'no' ? no : 'Não foi possível confirmar agora com o fornecedor. Tente mais tarde.' }
+  const [metrics, backups, firewall, docker, snapshot] = await Promise.all([
+    client.supports(`${vm}/metrics?date_from=${new Date(Date.now() - 86400000).toISOString().slice(0, 10)}&date_to=${new Date().toISOString().slice(0, 10)}`),
+    client.supports(`${vm}/backups`), client.supports('/api/vps/v1/firewall'), client.supports(`${vm}/docker`),
+    client.snapshot(vmId).then(() => 'yes' as const).catch(() => 'unknown' as const), // 404 = «sem snapshot» (suportado)
+  ])
+  void r
+  const v: Record<string, Capability> = {
+    power: yes(), rootPassword: yes(), sshKeys: yes(), reinstall: yes(), hostname: yes(), ptr: yes(), nameservers: yes(),
+    metrics: verdict(metrics, 'As métricas não estão disponíveis para esta VM.'),
+    backups: verdict(backups, 'Cópias de segurança automáticas não estão incluídas neste plano/VM.'),
+    snapshots: verdict(snapshot, 'Snapshots não estão disponíveis para esta VM.'),
+    firewall: verdict(firewall, 'A firewall da Hostinger não está disponível para esta conta/VM.'),
+    docker: verdict(docker, 'O Docker Manager só existe em VMs com Docker instalado (use uma instalação com Docker em «SO e aplicações»).'),
+    console: { available: false, reason: 'A API da Hostinger não disponibiliza consola web para VPS.' },
+  }
+  capCache.set(vmId, { at: Date.now(), v })
+  return { capabilities: v }
+}
+
+// ── Docker Manager (só projetos já existentes: ligar, parar, reiniciar; remover exige confirmação) ──
+async function dockerProjects(client: any, vmId: string) {
+  const list = await client.docker(vmId).catch(() => null)
+  if (!list) throw new VpsManageError('O Docker Manager não está disponível neste VPS (ou não foi possível consultá-lo agora).', 409)
+  return list as { name: string; status?: string; containers?: { name?: string; image?: string; status?: string }[] }[]
+}
+export async function vpsDocker(profileId: string, serviceId: string) {
+  const { client, vmId } = await managed(profileId, serviceId)
+  const list = await dockerProjects(client, vmId)
+  return { projects: list.map(p => ({ name: p.name, status: p.status ?? null, containers: (p.containers ?? []).slice(0, 30).map(c => ({ name: c.name ?? null, image: c.image ?? null, status: c.status ?? null })) })) }
+}
+export async function vpsDockerOp(profileId: string, serviceId: string, input: { op?: unknown; project?: unknown; confirmText?: unknown }) {
+  const op = String(input.op ?? '')
+  if (!['start', 'stop', 'restart', 'down'].includes(op)) throw new VpsManageError('Operação inválida.')
+  if (op === 'down') confirm(input.confirmText, 'REMOVER')
+  const { r, client, vmId } = await managed(profileId, serviceId)
+  const list = await dockerProjects(client, vmId)
+  const project = list.find(p => p.name === String(input.project ?? ''))
+  if (!project) throw new VpsManageError('Projeto inexistente neste VPS.', 404)
+  const res = await client.op(`docker-${op}` as 'docker-start', { vm: vmId, project: project.name })
+  if (!res.ok) throw new VpsManageError(`A Hostinger não aceitou a operação (${res.message}).`, 502)
+  await audit(r, 'client_docker', `Docker: ${op} do projeto «${project.name.slice(0, 64)}»`, profileId)
+  return vpsDocker(profileId, serviceId)
+}
+
+// ── DNS do VPS: hostname, DNS inverso (PTR) e servidores de nomes da VM ──
+const HOSTNAME = /^(?=.{3,191}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/
+const PTR_DOMAIN = /^(?=.{4,191}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
+const PUBLIC_V4 = (ip: string) => { const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/); if (!m) return false; const o = m.slice(1).map(Number); if (o.some(n => n > 255)) return false
+  return !(o[0] === 0 || o[0] === 10 || o[0] === 127 || o[0] >= 224 || (o[0] === 169 && o[1] === 254) || (o[0] === 172 && o[1] >= 16 && o[1] <= 31) || (o[0] === 192 && o[1] === 168)) }
+export async function vpsDns(profileId: string, serviceId: string) {
+  const { client, vmId } = await managed(profileId, serviceId)
+  const vm = await client.virtualMachine(vmId).catch(() => null)
+  if (!vm) throw new VpsManageError('Não foi possível consultar o VPS agora.', 503)
+  const ips = [...(vm.ipv4 ?? []).map(x => ({ v: 4, ...x })), ...(vm.ipv6 ?? []).map(x => ({ v: 6, ...x }))]
+  return { hostname: vm.hostname ?? null, ips: ips.map((x: any) => ({ id: x.id ?? null, address: x.address, version: x.v, ptr: x.ptr ?? null })) }
+}
+export async function vpsDnsOp(profileId: string, serviceId: string, input: Record<string, unknown>) {
+  const op = String(input.op ?? '')
+  if (!['hostname-set', 'hostname-reset', 'ptr-set', 'ptr-delete', 'nameservers-set'].includes(op)) throw new VpsManageError('Operação inválida.')
+  const { r, client, vmId } = await managed(profileId, serviceId)
+  await busyGuard(client, vmId)
+  let res: any, what = op
+  if (op === 'hostname-set') {
+    const h = String(input.hostname ?? '').trim().toLowerCase()
+    if (!HOSTNAME.test(h)) throw new VpsManageError('Hostname inválido (letras minúsculas, números, hífenes e pontos).', 422)
+    res = await client.op('hostname-set', { vm: vmId, body: { hostname: h } }); what = `hostname → ${h}`
+  } else if (op === 'hostname-reset') {
+    confirm(input.confirmText, 'REPOR'); res = await client.op('hostname-reset', { vm: vmId }); what = 'hostname e PTR repostos ao valor por omissão'
+  } else if (op === 'ptr-set' || op === 'ptr-delete') {
+    const dns = await vpsDns(profileId, serviceId)
+    const ip = dns.ips.find(x => String(x.id) === String(input.ipId ?? '')) // só IPs DESTA VM
+    if (!ip || ip.id == null) throw new VpsManageError('Endereço IP inexistente neste VPS.', 404)
+    if (op === 'ptr-set') {
+      const d = String(input.domain ?? '').trim().toLowerCase().replace(/\.$/, '')
+      if (!PTR_DOMAIN.test(d)) throw new VpsManageError('Domínio inválido para o DNS inverso (ex.: servidor.exemplo.pt).', 422)
+      res = await client.op('ptr-set', { vm: vmId, ip: ip.id, body: { domain: d } }); what = `PTR de ${ip.address} → ${d}`
+    } else { confirm(input.confirmText, 'REMOVER'); res = await client.op('ptr-delete', { vm: vmId, ip: ip.id }); what = `PTR de ${ip.address} removido` }
+  } else {
+    confirm(input.confirmText, 'ALTERAR')
+    const ns = [input.ns1, input.ns2, input.ns3].map(x => String(x ?? '').trim()).filter(Boolean)
+    if (!ns.length || ns.some(x => !PUBLIC_V4(x))) throw new VpsManageError('Indique 1 a 3 servidores de nomes com endereços IPv4 públicos (ex.: 1.1.1.1).', 422)
+    res = await client.op('nameservers-set', { vm: vmId, body: Object.fromEntries(ns.map((x, i) => [`ns${i + 1}`, x])) }); what = `servidores de nomes → ${ns.join(', ')}`
+  }
+  if (!res.ok) throw new VpsManageError(`A Hostinger não aceitou a operação (${res.message}). Nada foi alterado.`, 502)
+  await audit(r, 'client_dns', what, profileId)
+  return vpsDns(profileId, serviceId)
 }

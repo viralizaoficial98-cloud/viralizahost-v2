@@ -222,8 +222,9 @@ http.createServer(async (req, res) => {
     const vm = createVm(it, { hostname: url.searchParams.get('hostname') || undefined }, sb.id, 'initial', false)
     return send(res, 200, { id: vm.id })
   }
-  if (p === '/_subs_clear' && req.method === 'POST') { const used = new Set([...vms.values()].map(v => v.subscription_id)); for (const [k, v] of subs) if (v._orphan || !used.has(k)) subs.delete(k); return send(res, 200, { ok: true }) } // remove as subscrições avulsas e as sem VM (ambiguidade entre suítes)
+  if (p === '/_subs_clear' && req.method === 'POST') { const all = new URL(req.url, 'http://x').searchParams.get('all') === '1', used = new Set([...vms.values()].map(v => v.subscription_id)); for (const [k, v] of subs) if (all || v._orphan || !used.has(k)) subs.delete(k); return send(res, 200, { ok: true }) } // remove as subscrições avulsas e as sem VM (ambiguidade entre suítes)
   if (p === '/_templates' && req.method === 'POST') { tplSet = url.searchParams.get('set') === 'al10' ? 'al10' : 'default'; return send(res, 200, { tplSet }) }
+  if (p === '/_docker' && req.method === 'POST') { const v = vms.get(Number(url.searchParams.get('vm'))); if (!v) return send(res, 404, {}); v._docker = url.searchParams.get('on') !== '0'; return send(res, 200, { ok: true }) }
   if (p === '/_stats') return send(res, 200, { ...stats, purchases: Object.fromEntries(purchases), whois: whois.length, vpsPurchases: Object.fromEntries(vpsPurchases) })
   if (p === '/_vps_pay' && req.method === 'POST') {
     const sub = url.searchParams.get('subscription'); const x = vpsPending.get(sub)
@@ -282,6 +283,31 @@ http.createServer(async (req, res) => {
   }
   // ── Cloud VPS (3.9.2): subscrições, métricas, backups, snapshot, hostname, firewall ──
   if (req.method === 'GET' && p === '/api/billing/v1/subscriptions') { stats.reads++; return send(res, 200, [...subs.values()]) }
+  // Docker Manager, PTR e servidores de nomes (3.9.2). O Docker só existe em VMs com «Docker» no template (ou ligado por POST /_docker?vm=ID)
+  { const dm = p.match(/^\/api\/vps\/v1\/virtual-machines\/(\d+)\/(docker|ptr|nameservers)(?:\/([^/]+))?(?:\/(start|stop|restart|down))?$/)
+    if (dm) {
+      const vm = vms.get(Number(dm[1])); if (!vm) return send(res, 404, { error: 'Virtual machine not found' })
+      if (dm[2] === 'docker') {
+        if (!vm._docker && !/docker/i.test(vm.template?.name ?? '')) return send(res, 404, { error: 'Docker Manager is not available for this virtual machine.' })
+        vm._projects ??= [{ name: 'app-web', status: 'running', path: '/docker/app-web', containers: [{ name: 'web', image: 'nginx:latest', status: 'running', health: 'healthy' }] }]
+        if (req.method === 'GET' && !dm[3]) { stats.reads++; return send(res, 200, { data: vm._projects }) }
+        const pr = vm._projects.find(x => x.name === dm[3]); if (!pr) return send(res, 404, { error: 'Project not found' })
+        vmOp(vm.id); stats.dockerOps = (stats.dockerOps ?? 0) + 1
+        if (dm[4] === 'down') vm._projects = vm._projects.filter(x => x !== pr); else pr.status = dm[4] === 'stop' ? 'exited' : 'running'
+        return send(res, 200, actView(addAction(vm, `docker_${dm[4]}`, Date.now() + 200)))
+      }
+      if (dm[2] === 'ptr') {
+        const ip = [...(vm.ipv4 ?? []), ...(vm.ipv6 ?? [])].find(x => String(x.id) === dm[3]); if (!ip) return send(res, 404, { error: 'IP address not found' })
+        vmOp(vm.id); stats.ptrOps = (stats.ptrOps ?? 0) + 1
+        if (req.method === 'POST') { const b = await body(req); if (!b.domain) return send(res, 422, { error: 'domain required' }); ip.ptr = b.domain } else ip.ptr = null
+        return send(res, 200, actView(addAction(vm, 'ptr_update', Date.now() + 200)))
+      }
+      if (dm[2] === 'nameservers' && req.method === 'PUT') {
+        const b = await body(req); if (!b.ns1) return send(res, 422, { error: 'ns1 required' })
+        vmOp(vm.id); stats.nsOps = (stats.nsOps ?? 0) + 1; vm._ns = [b.ns1, b.ns2, b.ns3].filter(Boolean)
+        return send(res, 200, actView(addAction(vm, 'nameservers_update', Date.now() + 200)))
+      }
+    } }
   vmm = p.match(/^\/api\/vps\/v1\/virtual-machines\/(\d+)\/(metrics|backups|snapshot|hostname)(?:\/(\d+|restore))?(?:\/(restore))?$/)
   if (vmm) {
     const id = Number(vmm[1]), vm = vms.get(id), what = vmm[2]
@@ -306,6 +332,7 @@ http.createServer(async (req, res) => {
       if (req.method === 'POST' && vmm[3] === 'restore') { if (!snaps.has(id)) return send(res, 422, { error: 'No snapshot.' }); return send(res, 200, actView(addAction(vm, 'snapshot_restore', Date.now() + 800))) }
       if (req.method === 'DELETE') { snaps.delete(id); return send(res, 200, actView(addAction(vm, 'snapshot_delete', Date.now() + 300))) }
     }
+    if (what === 'hostname' && req.method === 'DELETE') { vmOp(id); vm.hostname = `srv${id}.hstgr.cloud`; for (const ip of vm.ipv4 ?? []) ip.ptr = null; stats.hostnames = (stats.hostnames ?? 0) + 1; return send(res, 200, actView(addAction(vm, 'hostname_reset', Date.now() + 200))) }
     if (what === 'hostname' && req.method === 'PUT') {
       const b = await body(req)
       if (!/^[a-z0-9.-]{3,191}$/.test(String(b.hostname ?? ''))) return send(res, 422, { error: 'Invalid hostname.' })
