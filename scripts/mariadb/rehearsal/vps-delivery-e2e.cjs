@@ -272,14 +272,14 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
     ok((await buys()) === n5, 'nenhuma compra')
 
     // ── 6. Verificação plano → SKU ──
-    console.log('\n6. Plano ≠ item (caso VH-ORD-202612-0001): bloqueio antes da compra')
+    console.log('\n6. Item que NÃO corresponde aos recursos vendidos (4 vCPU / 16 GB / 200 GB num KVM 2): bloqueio antes da compra')
     const o6 = await newOrder(c2, p1.slug); made.push(o6.id); await approve(o6.id); let s6 = await svcOf(o6.id)
     const realSpecs = (await one('SELECT plan_specs FROM products WHERE id = ?', [p1.id])).plan_specs
     const bad = JSON.parse(typeof realSpecs === 'string' ? realSpecs : JSON.stringify(realSpecs)); bad.vcpu = 4; bad.ramGb = 16; bad.diskGb = 200
     await db.query('UPDATE products SET plan_specs = ? WHERE id = ?', [JSON.stringify(bad), p1.id])
     const n6 = await buys()
     rr = await start(s6); s6 = await svcOf(o6.id); const v6 = await view(o6.id)
-    ok((await buys()) === n6, 'plano NVMe 4 (4 vCPU/16 GB/200 GB) → item KVM 2: NADA foi comprado')
+    ok((await buys()) === n6, 'recursos vendidos 4 vCPU/16 GB/200 GB ≠ KVM 2 (2/8/100): NADA foi comprado')
     ok(v6.vps.stage === 'blocked' && v6.vps.planCheck && /KVM|vCPU|memória|RAM|disco/i.test(JSON.stringify(v6.vps.planCheck)), `bloqueado com explicação: ${JSON.stringify(v6.vps.planCheck).slice(0, 180)}`)
     await db.query('UPDATE products SET plan_specs = ? WHERE id = ?', [typeof realSpecs === 'string' ? realSpecs : JSON.stringify(realSpecs), p1.id])
     rr = await start(s6); ok(rr.status === 200 && (await buys()) - n6 === 1, 'mapeamento corrigido → nova tentativa autorizada compra uma vez')
@@ -355,6 +355,68 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
       await ctx.close()
     }
     await db.query("UPDATE shopping_carts c JOIN profiles p ON p.id = c.profile_id SET c.items = '[]' WHERE p.email IN (?, ?)", [C1.email, C2.email])
+    // ── 9b. Caso real: «VPS NVMe 4» (ViralizaHost) = «KVM 2» (Hostinger), Campinas, AlmaLinux 9, ciclo anual ──
+    console.log('\n9b. VPS NVMe 4 = KVM 2 (2 vCPU / 8 GB / 100 GB NVMe / 8 TB): validação por mapeamento, recursos e ciclo — não pelo nome')
+    {
+      await mockPost('/_dcs?set=ten'); await adm.req(INT, { method: 'POST', body: { action: 'test' } })   // lista de centros de dados com Campinas (307)
+      await adm.req(INT, { method: 'POST', body: { autoProvision: true, confirmAuto: true, paymentMethodId: 7001, enabledLocations: [LOC, '19', '307'], enabledImages: [IMG, '1077', '1230'] } })
+      const provBR = (await adm.req(`${API}?provider=1`)).json.provider
+      const kvm2br = provBR.items.find(i => i.id === 'hostingercombr-vps-kvm2')
+      const y1 = kvm2br?.prices.find(x => x.id === 'hostingercombr-vps-kvm2-brl-1y')
+      ok(!!y1 && y1.period === 12, 'catálogo (simulador) tem hostingercombr-vps-kvm2-brl-1y, 12 meses')
+      const pN = pl0.find(x => x.name === 'VPS NVMe 4') ?? p1
+      const cur = (await plans()).find(x => x.id === pN.id)
+      const sku = 'hostingercombr-vps-kvm2-brl-1y'
+      r = await adm.req(API, { method: 'PUT', body: asInput(cur, { saleStatus: 'active', specs: { vcpu: 2, ramGb: 8, diskGb: 100, diskType: 'NVMe', traffic: { value: 8, unit: 'TB' }, network: { value: 1, unit: 'Gbps' } },
+        providerProductId: 'hostingercombr-vps-kvm2', providerSpecs: kvm2br.specs, providerMode: 'auto' },
+        { monthly: { publish: false }, '1year': { discount: 0, publish: true, providerItemId: sku, providerCostMinor: y1.first_period_price ?? y1.price, providerCurrency: 'BRL', providerCostLimitMinor: Math.ceil((y1.first_period_price ?? y1.price) * 1.1) }, '2years': { publish: false } }) })
+      ok(r.status === 200, 'plano «VPS NVMe 4» associado ao produto KVM 2 (BR) com o item …-brl-1y', r.json?.error)
+      const lineR = { ...vpsLine(pN.slug, { location: '307', image: '1230' }), cycle: '1year' }
+      const qR = await quote(c1, [lineR]); const rR = await placeOrder(c1, [lineR], qR?.quote?.total)
+      const oR = rR.json?.order?.id; ok(!!oR, 'encomenda: VPS NVMe 4, ciclo anual, Campinas, AlmaLinux 9', JSON.stringify(rR.json?.quote?.lines?.[0]?.error ?? rR.json?.quote?.lines?.[0]?.options ?? Object.keys(rR.json?.quote?.lines?.[0] ?? {}))); made.push(oR)
+      await approve(oR); let sR = await svcOf(oR)
+      const optR = JSON.parse((await one('SELECT options FROM order_items WHERE order_id = ?', [oR])).options)
+      ok(optR.plan?.name === 'VPS NVMe 4' && optR.plan.providerItemId === sku && optR.location.id === '307' && /Campinas/.test(optR.location.label) && optR.image.id === '1230' && /AlmaLinux 9/.test(optR.image.label), `encomenda guarda: ${optR.plan?.name} · ${optR.plan?.providerItemId} · ${optR.location.label} · ${optR.image.label}`)
+      // Simula o caso real: a Hostinger cria a subscrição e responde HTTP 500 (sem VM na API)
+      await fetch(`${MOCK}/_subs_clear`, { method: 'POST' }); await mockPost('/_next?mode=erro500')
+      const nR = await buys()
+      rr = await start(sR); sR = await svcOf(oR)
+      ok((await buys()) - nR === 1 && String((await mockStats()).vpsPurchases500 ?? 0) !== '0', 'passou a verificação do mapeamento (nome «NVMe 4» ≠ «KVM 2» não bloqueia) e a compra foi tentada uma vez; HTTP 500')
+      ok(!sR.plan_check || JSON.parse(sR.plan_check).ok === true, 'verificação plano→item: OK por mapeamento, recursos e ciclo', sR.plan_check)
+      rr = await act({ action: 'vps_reconcile', serviceId: sR.id }); sR = await svcOf(oR); let vR = await view(oR)
+      ok(!!sR.sub && !sR.vm && !vR.vps.divergence?.pending && vR.vps.stage === 'subscription_pending', `subscrição KVM 2 reconciliada com a encomenda (${sR.sub}) sem divergência por nome; sem VM utilizável → motivo e nova consulta (${vR.vps.stage})`, rr.json?.result?.message)
+      ok(/subscri/i.test(rr.json?.result?.message ?? '') && (await buys()) - nR === 1, 'mensagem explica o motivo e não há nova compra')
+      // A VM aparece (ID confirmado) no estado inicial; a identificação é por subscrição → «Concluir configuração»
+      const vmR = (await mockPost(`/_materialize?subscription=${sR.sub}&hostname=${hn()}`)).json?.id
+      await act({ action: 'vps_reconcile', serviceId: sR.id }); sR = await svcOf(oR); vR = await view(oR)
+      ok(String(sR.vm) === String(vmR) && vR.vps.stage === 'needs_setup' && vR.vps.canComplete === true, `VM ${vmR} confirmada no estado inicial → «Concluir configuração» disponível`, JSON.stringify({ vm: sR.vm, stage: vR.vps.stage }))
+      // AlmaLinux 9 indisponível: pede aprovação antes de trocar a versão
+      await mockPost('/_templates?set=al10'); const setups0 = (await mockStats()).vpsSetups
+      rr = await act({ action: 'vps_complete_setup', serviceId: sR.id, confirm: true }); sR = await svcOf(oR); vR = await view(oR)
+      ok((await mockStats()).vpsSetups === setups0 && vR.vps.divergence?.pending?.kind === 'template' && /AlmaLinux 9/.test(JSON.stringify(vR.vps.divergence.pending)), 'AlmaLinux 9 indisponível: nada configurado; divergência de sistema pede aprovação (contratado AlmaLinux 9)', JSON.stringify(vR.vps.divergence?.pending ?? rr.json).slice(0, 220))
+      rr = await act({ action: 'vps_approve_divergence', serviceId: sR.id, kind: 'template', templateId: 1231, notes: 'cliente aceita AlmaLinux 10', confirmText: 'ACEITO A DIVERGENCIA' })
+      ok(rr.status === 200, 'aprovação expressa da troca para AlmaLinux 10', rr.json?.error)
+      await act({ action: 'vps_complete_setup', serviceId: sR.id, confirm: true })
+      let sb = (await mockStats()).vpsSetupBodies?.at(-1)
+      ok(sb && String(sb.vm) === String(vmR) && String(sb.template_id) === '1231' && String(sb.data_center_id) === '307', 'após aprovar: setup na VM confirmada com template 1231 e Campinas (307)', JSON.stringify(sb))
+      ok((await buys()) - nR === 1, 'em todo o caso real: uma só compra (nenhuma nova)')
+      await mockPost('/_templates?set=default'); await waitActive(sR.id)
+      // Variante com AlmaLinux 9 disponível: configura exatamente o pedido, sem divergência
+      await fetch(`${MOCK}/_subs_clear`, { method: 'POST' })
+      const lineR2 = { ...vpsLine(pN.slug, { location: '307', image: '1230' }), cycle: '1year' }
+      const qR2 = await quote(c1, [lineR2]); const oR2 = (await placeOrder(c1, [lineR2], qR2?.quote?.total)).json?.order?.id; made.push(oR2); await approve(oR2)
+      let s2R = await svcOf(oR2)
+      const subR2 = (await mockPost('/_sub?name=KVM%202%20(BR)&period=12')).json?.id
+      const vmR2 = (await mockPost(`/_materialize?subscription=${subR2}&hostname=${hn()}`)).json?.id
+      rr = await act({ action: 'vps_link', serviceId: s2R.id, vmId: String(vmR2) }); s2R = await svcOf(oR2)
+      ok(rr.status < 400 && String(s2R.vm) === String(vmR2), 'VM KVM 2 existente (ID confirmado) associada à encomenda sem divergência de nome', rr.json?.error)
+      await act({ action: 'vps_complete_setup', serviceId: s2R.id, confirm: true }).catch(() => {})
+      sb = (await mockStats()).vpsSetupBodies?.at(-1)
+      ok(sb && String(sb.template_id) === '1230' && String(sb.data_center_id) === '307', 'AlmaLinux 9 disponível: configurada com o template 1230 e Campinas, sem pedir aprovação', JSON.stringify(sb))
+      // Restaura o plano (a reposição final do ensaio repõe o resto)
+      await adm.req(API, { method: 'PUT', body: asInput((await plans()).find(x => x.id === pN.id), {}, {}) }).catch(() => {})
+    }
+
     // Captura do painel (tarefas) e do estado final
     {
       const { ctx, p } = await ctxFor(b, DESKTOP, adm.cookie)
@@ -371,7 +433,7 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
   } catch (e) {
     ok(false, 'execução', e.stack)
   } finally {
-    await fetch(`${MOCK}/_templates?set=default`, { method: 'POST' }).catch(() => {}); await fetch(`${MOCK}/_next?mode=ok`, { method: 'POST' }).catch(() => {}); await fetch(`${MOCK}/_subs_clear`, { method: 'POST' }).catch(() => {})
+    await fetch(`${MOCK}/_templates?set=default`, { method: 'POST' }).catch(() => {}); await fetch(`${MOCK}/_dcs?set=default`, { method: 'POST' }).catch(() => {}); await fetch(`${MOCK}/_next?mode=ok`, { method: 'POST' }).catch(() => {}); await fetch(`${MOCK}/_subs_clear`, { method: 'POST' }).catch(() => {})
     await db.query("UPDATE vps_provider_settings SET options = JSON_SET(COALESCE(options, '{}'), '$.commercialMode', ?) WHERE id = 1", [cvModeBefore ?? 'request_only']).catch(() => {})
     try {
       await db.beginTransaction()
