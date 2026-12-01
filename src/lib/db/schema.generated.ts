@@ -5890,6 +5890,68 @@ export const SCHEMA_META: SchemaMeta = {
     },
     "relations": []
   },
+  "vps_host_keys": {
+    "pk": [
+      "id"
+    ],
+    "unique": [],
+    "columns": {
+      "id": {
+        "kind": "uuid"
+      },
+      "service_id": {
+        "kind": "uuid"
+      },
+      "provider_vm_id": {
+        "kind": "text"
+      },
+      "algorithm": {
+        "kind": "text",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "fingerprint": {
+        "kind": "text"
+      },
+      "status": {
+        "kind": "enum",
+        "values": [
+          "trusted",
+          "superseded",
+          "revoked"
+        ],
+        "hasDefault": true
+      },
+      "validation_channel": {
+        "kind": "text"
+      },
+      "note": {
+        "kind": "text",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "validated_by": {
+        "kind": "uuid",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "created_at": {
+        "kind": "timestamp",
+        "hasDefault": true
+      },
+      "superseded_at": {
+        "kind": "timestamp",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "superseded_reason": {
+        "kind": "text",
+        "hasDefault": true,
+        "nullable": true
+      }
+    },
+    "relations": []
+  },
   "vps_instances": {
     "pk": [
       "id"
@@ -6613,6 +6675,96 @@ export const SCHEMA_META: SchemaMeta = {
       "created_at": {
         "kind": "timestamp",
         "hasDefault": true
+      }
+    },
+    "relations": []
+  },
+  "vps_terminal_sessions": {
+    "pk": [
+      "id"
+    ],
+    "unique": [],
+    "columns": {
+      "id": {
+        "kind": "uuid"
+      },
+      "service_id": {
+        "kind": "uuid"
+      },
+      "profile_id": {
+        "kind": "uuid"
+      },
+      "provider_vm_id": {
+        "kind": "text"
+      },
+      "ssh_user": {
+        "kind": "text"
+      },
+      "client_ip": {
+        "kind": "text",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "started_at": {
+        "kind": "timestamp",
+        "hasDefault": true
+      },
+      "ended_at": {
+        "kind": "timestamp",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "result": {
+        "kind": "text",
+        "hasDefault": true
+      },
+      "end_reason": {
+        "kind": "text",
+        "hasDefault": true,
+        "nullable": true
+      }
+    },
+    "relations": []
+  },
+  "vps_terminal_tickets": {
+    "pk": [
+      "id"
+    ],
+    "unique": [
+      [
+        "ticket_hash"
+      ]
+    ],
+    "columns": {
+      "id": {
+        "kind": "uuid"
+      },
+      "ticket_hash": {
+        "kind": "text"
+      },
+      "profile_id": {
+        "kind": "uuid"
+      },
+      "session_id": {
+        "kind": "uuid"
+      },
+      "service_id": {
+        "kind": "uuid"
+      },
+      "provider_vm_id": {
+        "kind": "text"
+      },
+      "created_at": {
+        "kind": "timestamp",
+        "hasDefault": true
+      },
+      "expires_at": {
+        "kind": "timestamp"
+      },
+      "used_at": {
+        "kind": "timestamp",
+        "hasDefault": true,
+        "nullable": true
       }
     },
     "relations": []

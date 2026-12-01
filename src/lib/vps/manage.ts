@@ -8,13 +8,14 @@ import { ACTION_PENDING, type VpsAction } from './hostinger-vps'
 import { VPS_CLIENT_STATE, accessUrlFor, fitsLocation, vpsClientState, type VpsClientState } from './install-shared'
 import { VPS_CYCLES } from '@/lib/commerce/vps-shared'
 import { assertVmNotProtected, loadCloudSettings } from './cloud'
+import { invalidateHostKeys } from './hostkeys'
 
 // «Os meus VPS» (Área do Cliente). Cada função recebe o id do cliente autenticado e só actua sobre serviços dele
 // (services.profile_id). Nenhuma palavra-passe é guardada, registada ou enviada por e-mail: a palavra-passe root
 // segue uma única vez, por HTTPS, para a API da Hostinger e é descartada. Consola: a API não a disponibiliza.
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-export class VpsManageError extends Error { constructor(message: string, public status = 400) { super(message) } }
+export class VpsManageError extends Error { constructor(message: string, public status = 400, public code?: string) { super(message) } }
 const json = (v: unknown) => { if (!v) return null; try { return typeof v === 'string' ? JSON.parse(v) : v } catch { return null } }
 
 export interface MyVps {
@@ -85,7 +86,7 @@ async function own(profileId: string, serviceId: string) {
 }
 export async function getMyVps(profileId: string, serviceId: string) { return toMyVps(await own(profileId, serviceId)) }
 
-async function audit(r: { op_id: string | null; id: string }, event: string, detail: string, actor: string) {
+export async function audit(r: { op_id: string | null; id: string }, event: string, detail: string, actor: string) {
   const opId = r.op_id
   if (opId) await getPool().query('INSERT INTO vps_provider_events (id, provider_order_id, event, detail, actor) VALUES (?, ?, ?, ?, ?)', [randomUUID(), opId, event, detail.slice(0, 500), actor]).catch(() => {})
   await getPool().query("INSERT INTO activity_logs (id, profile_id, action, entity_type, entity_id, description) VALUES (UUID(), ?, 'update', 'service', ?, ?)", [actor, r.id, `VPS: ${detail}`.slice(0, 500)]).catch(() => {})
@@ -105,6 +106,14 @@ async function managed(profileId: string, serviceId: string) {
   const cl = await vpsClient('read')
   if ('error' in cl) throw new VpsManageError('Gestão temporariamente indisponível. Tente mais tarde ou peça suporte.', 503)
   return { r, v, client: cl.client, vmId: String(r.provider_vm_id) }
+}
+
+/** Terminal SSH: reutiliza TODAS as verificações de titularidade de managed() (dono, VM protegida, interna, de outro serviço, API) e exige VPS pronto com IP. */
+export async function ownedVmForTerminal(profileId: string, serviceId: string) {
+  const { r, v, vmId } = await managed(profileId, serviceId)
+  if (v.state !== 'ready') throw new VpsManageError('O VPS ainda não está pronto.', 409, 'not_ready')
+  if (!v.ip) throw new VpsManageError('Este VPS ainda não tem endereço IP.', 409, 'no_ip')
+  return { r, v, vmId, ip: v.ip, user: v.sshUser }
 }
 
 /** Estado em tempo real (estado da VM e últimas acções) para mostrar o progresso. */
@@ -218,6 +227,7 @@ export async function reinstall(profileId: string, serviceId: string, input: { i
   const req = json(r.request) ?? {}
   req.current_image = { id: img.id, label: img.label, category: img.category, name: img.name, version: img.version, includedOs: img.includedOs }
   await getPool().query('UPDATE vps_provider_orders SET request = ? WHERE id = ?', [JSON.stringify(req), r.op_id])
+  await invalidateHostKeys(r.id, 'reinstall')   // nova instalação = nova chave de host: exige validação explícita
   await audit(r, 'client_reinstall', `reinstalação com «${img.label}» (template ${img.id}) confirmada pelo cliente; acção ${res.action?.id ?? '—'}`, profileId)
   return { action: res.action }
 }

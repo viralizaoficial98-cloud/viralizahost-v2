@@ -2,6 +2,7 @@ import 'server-only'
 import { randomInt, randomUUID } from 'node:crypto'
 import { getPool } from '@/lib/db/pool'
 import { decryptSecret, encryptSecret } from '@/lib/crypto'
+import { hostKeyState } from './hostkeys'
 import { compareSpecs, VPS_CYCLES, type VpsSpecs } from '@/lib/commerce/vps-shared'
 import { specsFromMetadata, specsFromVm } from './hostinger-specs'
 import type { Subscription, VirtualMachine, VpsCatalogItem } from './hostinger-vps'
@@ -251,7 +252,7 @@ export async function vpsAdminView(c: any, op: any, opts: { paymentStatus: strin
     stage, config: describeConfig(c), startedBy: startedByName, startedAt: op?.started_at ? String(op.started_at) : null,
     paymentValidatedBy: v ? (v.full_name || v.email || null) : null, paymentValidatedAt: v?.paid_at ? String(v.paid_at) : null,
     purchaseStatus: op?.status ?? null, setupStatus: op?.setup_status ?? null, setupMessage: op?.setup_message ?? null,
-    planCheck: pc, divergence: div, monarx: !!Number(op?.monarx ?? 0), accessSecret: secret,
+    planCheck: pc, divergence: div, monarx: !!Number(op?.monarx ?? 0), accessSecret: secret, hostKey: await hostKeyState(c.id),
     canStart: opts.paymentStatus === 'paid' && !opts.serviceActive && (!op || op.status === 'pending' || (op.status === 'failed' && !op.provider_order_id)) && !div.pending && stage !== 'awaiting_choice',
     canComplete: stage === 'needs_setup' && !div.pending,
   }

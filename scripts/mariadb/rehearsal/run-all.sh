@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Ensaio completo contra a base de ENSAIO e o WHM simulado. Nunca apontar para produção.
 #   APP_LOG=/caminho/next.log BASE_URL=http://localhost:3000 bash scripts/mariadb/rehearsal/run-all.sh
+# Terminal SSH: o Next de ensaio também precisa de TERMINAL_INTERNAL_SECRET (≥ 32 caracteres), TERMINAL_ALLOW_PRIVATE_TARGETS=1, VPS_SSH_PORT=22022 e TERMINAL_TICKETS_PER_MINUTE=40, e têm de estar a correr scripts/terminal/server.mjs (:3101, TERMINAL_ALLOWED_ORIGIN=http://localhost:3200, TERMINAL_VERIFY_SECONDS=2) e mock-edge.mjs (:3200).
 # O processo Next de ensaio deve correr com RDAP_BOOTSTRAP_URL=http://127.0.0.1:12088/dns.json (mock-rdap.mjs),
 # NODE_EXTRA_CA_CERTS=<certificado do WHM simulado>, ORDER_RATE_LIMIT=500, QUOTE_RATE_LIMIT=200,
 # REGISTRAR_TEST_PROVISIONING=1, REGISTRAR_TIMEOUT_MS=2000, RESELLER_PROVISIONING_ENABLED=1, RESELLER_WHM_TIMEOUT_MS=4000, RESELLER_REQUEST_RATE_LIMIT=1000, RESELLER_REQUEST_EMAIL_LIMIT=1000, RESELLER_CLIENT_RATE_LIMIT=1000, VPS_PROVIDER_TIMEOUT_MS=2000, VPS_CLIENT_RATE_LIMIT=5000, VPS_REQUEST_RATE_LIMIT=1000, LOGIN_RATE_LIMIT=100 e SIGNUP_RATE_LIMIT=200 (nunca em produção); RESEND_API_URL=http://127.0.0.1:12090 com mock-resend.mjs e RESEND_API_KEY fictícia «re_…» (com mock-registrar.mjs --delay=4000 na porta 12089 e mock-hostinger.mjs --delay=4000 --vps-ready=3000 na porta 12091).
@@ -37,6 +38,7 @@ else
   run "Transferência com domínio .ao a confirmar: pagar já, comprovativo, painel (desktop + telemóvel)" node --env-file=.env.local scripts/mariadb/rehearsal/bank-transfer-domain-e2e.cjs
   run "Hospedagem Premium: períodos, descontos e fichas de plano (desktop + telemóvel)" node --env-file=.env.local scripts/mariadb/rehearsal/hosting-plans-e2e.cjs
   run "E-mail Corporativo: períodos, descontos e fichas de plano (desktop + telemóvel)" node --env-file=.env.local scripts/mariadb/rehearsal/email-plans-e2e.cjs
+  run "Terminal SSH no navegador: WebSocket→SSH com servidor SSH descartável, tickets, origem, chave de host, revogação a meio, limites, titularidade, sem segredos em registos (desktop + telemóvel)" node --env-file=.env.local scripts/mariadb/rehearsal/vps-terminal-e2e.cjs
   run "Área do Cliente «Os meus VPS»: Acesso, chaves SSH (origem e remoção), capacidades, Docker, DNS, isolamento entre clientes, VMs protegidas, separadores (desktop + telemóvel)" node --env-file=.env.local scripts/mariadb/rehearsal/vps-access-e2e.cjs
   run "Venda e entrega de Cloud VPS: validar pagamento ≠ ativar, Iniciar ativação, compra única, HTTP 500, subscrição sem VM, Concluir configuração, divergências, credenciais (desktop)" node --env-file=.env.local scripts/mariadb/rehearsal/vps-delivery-e2e.cjs
   run "Servidor VPS: planos, compra, comprovativo e Hostinger VPS simulada (desktop + telemóvel)" node --env-file=.env.local scripts/mariadb/rehearsal/vps-purchase-e2e.cjs

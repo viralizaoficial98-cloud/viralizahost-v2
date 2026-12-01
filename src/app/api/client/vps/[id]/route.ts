@@ -2,6 +2,9 @@ import { NextResponse, type NextRequest } from 'next/server'
 import { createAuthClient } from '@/lib/supabase/server'
 import { VpsManageError, revealInitialAccess, addSshKey, availableInstalls, chooseInstall, getMyVps, liveStatus, powerAction, reinstall, setRootPassword, vpsAccess, vpsBackupOp, vpsBackups, vpsCapabilities, vpsDetails, vpsDns, vpsDnsOp, vpsDocker, vpsDockerOp, vpsFirewall, removeSshKey, vpsFirewallOp, vpsMetrics } from '@/lib/vps/manage'
 import { clientIp, rateLimit } from '@/lib/auth/rate-limit'
+import { cookies } from 'next/headers'
+import { issueTerminalTicket } from '@/lib/vps/terminal'
+import { SESSION_COOKIE } from '@/lib/auth/server'
 
 export const dynamic = 'force-dynamic'
 type Ctx = { params: Promise<{ id: string }> }
@@ -13,7 +16,7 @@ const LIMIT = Math.min(5000, Math.max(10, Number(process.env.VPS_CLIENT_RATE_LIM
 const limited = (me: string, req: NextRequest) => !rateLimit(`vps-client:${me}:${clientIp(req)}`, LIMIT, 10 * 60_000)
 async function uid() { const { data: { user } } = await (await createAuthClient()).auth.getUser(); return user?.id ?? null }
 const fail = (e: unknown) => e instanceof VpsManageError
-  ? NextResponse.json({ error: e.message }, { status: e.status })
+  ? NextResponse.json({ error: e.message, ...(e.code ? { code: e.code } : {}) }, { status: e.status })
   : (console.error('[client/vps/:id]', (e as Error).message), NextResponse.json({ error: 'Operação indisponível de momento.' }, { status: 500 }))
 
 export async function GET(req: NextRequest, { params }: Ctx) {
@@ -56,6 +59,8 @@ export async function POST(req: NextRequest, { params }: Ctx) {
       case 'ssh_key_remove': return NextResponse.json(await removeSshKey(me, id, { fingerprint: body.fingerprint, confirmText: body.confirmText }))
       case 'docker_op': return NextResponse.json(await vpsDockerOp(me, id, { op: body.op, project: body.project, confirmText: body.confirmText }))
       case 'dns_op': return NextResponse.json(await vpsDnsOp(me, id, body))
+      // Terminal SSH: ticket de uso único (30 s). O navegador só envia o ID do serviço (no URL); o destino é resolvido no servidor
+      case 'terminal_ticket': return NextResponse.json(await issueTerminalTicket(me, id, (await cookies()).get(SESSION_COOKIE)?.value), { headers: { 'Cache-Control': 'no-store' } })
       case 'firewall_op': return NextResponse.json(await vpsFirewallOp(me, id, body))
       default: return NextResponse.json({ error: 'Operação inválida.' }, { status: 400 })
     }
