@@ -313,6 +313,7 @@ const hideChrome = p => p.addStyleTag({ content: 'header, [class*=sticky], [clas
     await p.screenshot({ path: `${OUT}/desktop-04-os-meus-vps.png`, fullPage: true })
     await p.setViewportSize({ width: 1440, height: 900 })
     await vcard.click(); await p.waitForURL(`**/vps/${svMain.id}`)
+    await p.getByTestId('vps-tab-overview').click()   // com o acesso por definir a página abre em «Acesso»
     await p.getByTestId('vps-power-state').filter({ hasText: /Ligado/ }).waitFor({ timeout: 15000 })
     ok(await p.getByTestId('vps-ssh').innerText() === `ssh root@${mine.ip}`, `instruções SSH com utilizador e endereço: «${await p.getByTestId('vps-ssh').innerText()}»`)
     ok(await p.getByTestId('vps-open-panel').getAttribute('href') === `https://${mine.ip}:2087`, 'botão de acesso ao painel com o endereço')
@@ -337,7 +338,8 @@ const hideChrome = p => p.addStyleTag({ content: 'header, [class*=sticky], [clas
     ok((await mockStats()).vpsPowerCalls - (pw0.vpsPowerCalls ?? 0) === 3, 'desligar, ligar e reiniciar executados e verificados na Hostinger')
     r = await clientAct(c2, svMain.id, { action: 'start' })
     ok(r.status === 409, `ligar um VPS já ligado → recusado sem chamar a API («${r.json?.error}»)`)
-    // Palavra-passe root
+    // Palavra-passe root (separador Acesso)
+    await p.getByTestId('vps-tab-access').click()
     await p.getByTestId('root-pw').fill('fraca'); await p.getByTestId('root-pw2').fill('fraca')
     ok(await p.locator('[data-testid=root-pw-save][disabled]').count() === 1, 'palavra-passe fraca: botão desactivado com as regras visíveis')
     await p.getByTestId('root-pw').fill('Viraliza#Teste1'); await p.getByTestId('root-pw2').fill('Viraliza#Teste1')
@@ -364,6 +366,7 @@ const hideChrome = p => p.addStyleTag({ content: 'header, [class*=sticky], [clas
     r = await clientAct(c2, svMain.id, { action: 'reinstall', image: UBU, acceptDataLoss: true, confirmText: 'sim' })
     ok(r.status === 422, 'reinstalar sem escrever REINSTALAR → recusado no servidor')
     const rc0 = (await mockStats()).vpsRecreates ?? 0
+    await p.getByTestId('vps-tab-os').click()
     await p.getByTestId('reinstall-image').selectOption(UBU)
     await p.getByTestId('reinstall-start').click()
     ok(/Todos os dados do VPS serão apagados/.test(await p.getByTestId('reinstall-warning').innerText()), 'aviso explícito de perda de dados')
@@ -374,6 +377,7 @@ const hideChrome = p => p.addStyleTag({ content: 'header, [class*=sticky], [clas
     await p.getByTestId('vps-reinstall').screenshot({ path: `${OUT}/desktop-06-reinstalar-confirmacao.png` })
     await p.getByTestId('reinstall-confirm').click()
     await waitMsg(p, /Reinstalação: concluído/, 30000)
+    await p.getByTestId('vps-tab-overview').click()
     ok(((await mockStats()).vpsRecreates ?? 0) - rc0 === 1 && /Ubuntu/.test(await p.getByTestId('vps-install').innerText()), 'reinstalado com Ubuntu 24.04 (uma operação)')
     ok(p.errors.length === 0, 'sem erros na página', p.errors.join(' | '))
     await ctx.close()
