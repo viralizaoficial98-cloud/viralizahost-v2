@@ -29,7 +29,8 @@ export interface Subscription {
 }
 export interface PurchaseRequest {
   item_id: string; payment_method_id?: number
-  setup: { template_id: number; data_center_id: number; hostname?: string; ssh_keys?: string[]; enable_backups?: boolean }
+  /** `password` e `install_monarx` só viajam no pedido (nunca são gravados nem registados). */
+  setup: { template_id: number; data_center_id: number; hostname?: string; ssh_keys?: string[]; enable_backups?: boolean; password?: string; install_monarx?: boolean }
 }
 export type PurchaseOutcome =
   | { kind: 'ok'; orderId: string | null; subscriptionId: string | null; orderStatus: string | null; vm: VirtualMachine | null; total: number | null; currency: string | null }

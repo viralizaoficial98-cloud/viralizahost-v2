@@ -1,4 +1,6 @@
 import 'server-only'
+import { vpsStage, VPS_STAGE_CLIENT, type VpsStage } from './stages'
+import { accessSecretInfo, revealAccessSecret, readDivergence } from './activation'
 import { getPool } from '@/lib/db/pool'
 import { randomUUID } from 'node:crypto'
 import { imageRow, publicVpsOptions, vpsClient } from './settings'
@@ -25,12 +27,15 @@ export interface MyVps {
   manageable: boolean; vmId: string | null; nextDue: string | null; reference: string
   /** Entrega: o cliente ainda não definiu senha root nem chave SSH (a senha gerada pela Hostinger não é devolvida). */
   accessPending: boolean; accessMethod: string | null; hostname: string | null; activatedAt: string | null
+  /** Percurso da venda (pagamento validado → ativação → pronto) e acesso inicial disponível para revelar uma vez. */
+  stage: VpsStage
+  credentials: { available: boolean; expiresAt: string | null; revealedAt: string | null } | null
 }
 
 const BASE_SQL = `SELECT s.id, s.status, s.provisioning_status, s.provisioning_error, s.next_due_date, s.profile_id, s.external_ref,
     o.id order_id, COALESCE(o.order_number, 'importado') order_number, IF(s.activation_source = 'import' AND o.id IS NULL, 'paid', o.payment_status) payment_status, oi.options, oi.billing_cycle,
     COALESCE(p.name, s.service_name) plan_name, p.slug plan_slug, p.plan_specs,
-    v.id op_id, v.provider, v.provider_vm_id, v.provider_status, v.ipv4, v.request, v.status op_status, v.access_method, v.access_configured_at, v.client_hostname, v.firewall_id, s.provisioned_at
+    v.id op_id, v.provider, v.provider_vm_id, v.started_at, v.setup_status, v.provider_subscription_id, v.divergence, v.provider_status, v.ipv4, v.request, v.status op_status, v.access_method, v.access_configured_at, v.client_hostname, v.firewall_id, s.provisioned_at
   FROM services s LEFT JOIN orders o ON o.id = s.order_id LEFT JOIN order_items oi ON oi.id = s.order_item_id LEFT JOIN products p ON p.id = s.product_id
   LEFT JOIN vps_provider_orders v ON v.service_id = s.id
   WHERE s.profile_id = ? AND ((p.category = 'vps' AND p.subcategory IS NULL) OR (s.activation_source = 'import' AND s.service_type = 'vps')) AND s.status <> 'cancelled'`
@@ -40,13 +45,18 @@ async function toMyVps(r: any): Promise<MyVps> {
   const req = json(r.request) ?? {}
   const cur = req.current_image ?? o.image ?? null
   const awaiting = !!o.later && !o.image?.id
-  const state = vpsClientState({ payment_status: r.payment_status, service_status: r.status, provisioning_status: r.provisioning_status, provisioning_error: r.provisioning_error, awaiting_choice: awaiting })
+  let state = vpsClientState({ payment_status: r.payment_status, service_status: r.status, provisioning_status: r.provisioning_status, provisioning_error: r.provisioning_error, awaiting_choice: awaiting })
+  const stage = vpsStage({ paymentStatus: r.payment_status, serviceActive: r.status === 'active' && r.provisioning_status === 'active', awaitingChoice: awaiting,
+    op: r.op_id ? { status: r.op_status, started_at: r.started_at ? String(r.started_at) : null, provider_vm_id: r.provider_vm_id, provider_subscription_id: r.provider_subscription_id, provider_status: r.provider_status, setup_status: r.setup_status } : null,
+    divergencePending: !!readDivergence(r).pending })
+  // Etapas de ativação: o cliente vê «pagamento validado / a ativar», não «intervenção» (a equipa trata das verificações)
+  if (['awaiting_activation', 'purchasing', 'purchase_unconfirmed', 'subscription_pending', 'needs_setup'].includes(stage) && state !== 'ready') state = 'preparing'
   const row = cur?.id ? await imageRow(cur.id) : null
   const ready = state === 'ready'
   const ip = ready ? r.ipv4 ?? null : null
   return {
     id: r.id, name: r.plan_name, plan: r.plan_name, cycleLabel: VPS_CYCLES.find(c => c.cycle === r.billing_cycle)?.label ?? r.billing_cycle ?? '—',
-    orderId: r.order_id, orderNumber: r.order_number, state, stateLabel: VPS_CLIENT_STATE[state].label,
+    orderId: r.order_id, orderNumber: r.order_number, state, stateLabel: state === 'preparing' ? VPS_STAGE_CLIENT[stage] : VPS_CLIENT_STATE[state].label,
     stateHelp: awaiting ? 'Escolha o que instalar para iniciarmos a preparação do VPS.' : VPS_CLIENT_STATE[state].help,
     // Mensagens internas (custos, ids do fornecedor) não são mostradas ao cliente
     message: state === 'intervention' && !awaiting ? 'A equipa foi notificada e está a tratar da activação. Pode pedir suporte com a referência abaixo.' : null,
@@ -59,6 +69,7 @@ async function toMyVps(r: any): Promise<MyVps> {
     accessPending: ready && !r.access_configured_at, accessMethod: r.access_method ?? null,
     hostname: ready ? (r.client_hostname ?? req.hostname ?? null) : null,
     activatedAt: r.provisioned_at ? String(r.provisioned_at instanceof Date ? r.provisioned_at.toISOString() : r.provisioned_at).slice(0, 10) : null,
+    stage, credentials: ready ? await accessSecretInfo(r.id) : null,
   }
 }
 
@@ -101,6 +112,18 @@ export async function liveStatus(profileId: string, serviceId: string) {
   if (vm.state && vm.state !== r.provider_status) await getPool().query('UPDATE vps_provider_orders SET provider_status = ? WHERE id = ?', [vm.state, r.op_id]).catch(() => {})
   const busy = (vm as any).actions_lock === 'locked' || actions.some(a => ACTION_PENDING.includes(String(a.state)))
   return { state: vm.state ?? null, ip: vm.ipv4?.[0]?.address ?? null, busy, actions: actions.map(a => ({ id: a.id, name: a.name ?? null, state: a.state, at: a.updated_at ?? a.created_at ?? null })) }
+}
+
+/** Revelação ÚNICA da senha inicial definida pela equipa: só o dono, só com o VPS pronto; o valor cifrado é apagado. */
+export async function revealInitialAccess(profileId: string, serviceId: string) {
+  const r = await own(profileId, serviceId)
+  const v = await toMyVps(r)
+  if (v.state !== 'ready') throw new VpsManageError('O VPS ainda não está pronto: as credenciais ficam disponíveis quando a instalação terminar.', 409)
+  await assertVmNotProtected(r.provider_vm_id).catch(e => { throw new VpsManageError(e.message, 403) })
+  const pw = await revealAccessSecret(r.id)
+  if (!pw) throw new VpsManageError('Não há credenciais iniciais por mostrar (já foram reveladas ou expiraram). Defina uma nova senha root abaixo.', 410)
+  await audit(r, 'client_access_revealed', 'credenciais iniciais reveladas ao cliente (valor não registado)', profileId)
+  return { password: pw, user: v.sshUser, host: v.ip, hostname: v.hostname }
 }
 
 /** Ligar, desligar, reiniciar — só quando o estado actual o permite e nenhuma operação está em curso. */

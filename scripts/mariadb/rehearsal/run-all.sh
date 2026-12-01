@@ -37,6 +37,7 @@ else
   run "Transferência com domínio .ao a confirmar: pagar já, comprovativo, painel (desktop + telemóvel)" node --env-file=.env.local scripts/mariadb/rehearsal/bank-transfer-domain-e2e.cjs
   run "Hospedagem Premium: períodos, descontos e fichas de plano (desktop + telemóvel)" node --env-file=.env.local scripts/mariadb/rehearsal/hosting-plans-e2e.cjs
   run "E-mail Corporativo: períodos, descontos e fichas de plano (desktop + telemóvel)" node --env-file=.env.local scripts/mariadb/rehearsal/email-plans-e2e.cjs
+  run "Venda e entrega de Cloud VPS: validar pagamento ≠ ativar, Iniciar ativação, compra única, HTTP 500, subscrição sem VM, Concluir configuração, divergências, credenciais (desktop)" node --env-file=.env.local scripts/mariadb/rehearsal/vps-delivery-e2e.cjs
   run "Servidor VPS: planos, compra, comprovativo e Hostinger VPS simulada (desktop + telemóvel)" node --env-file=.env.local scripts/mariadb/rehearsal/vps-purchase-e2e.cjs
   run "Cloud VPS: modos, pedidos com aprovação, pagamento, autorização, compra simulada (202), reconciliação, limites, VM interna protegida, Área do Cliente (desktop + telemóvel)" node --env-file=.env.local scripts/mariadb/rehearsal/cloud-vps-e2e.cjs
   run "Centros de dados: bandeira por país no seletor da compra, na configuração de VPS e no painel Cloud VPS; sem país/bandeira em falha → ícone neutro (desktop + telemóvel)" node --env-file=.env.local scripts/mariadb/rehearsal/dc-flags-e2e.cjs

@@ -5844,6 +5844,52 @@ export const SCHEMA_META: SchemaMeta = {
       }
     ]
   },
+  "vps_access_secrets": {
+    "pk": [
+      "id"
+    ],
+    "unique": [
+      [
+        "service_id",
+        "kind"
+      ]
+    ],
+    "columns": {
+      "id": {
+        "kind": "uuid"
+      },
+      "service_id": {
+        "kind": "uuid"
+      },
+      "kind": {
+        "kind": "text",
+        "hasDefault": true
+      },
+      "secret_enc": {
+        "kind": "text",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "created_by": {
+        "kind": "uuid",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "created_at": {
+        "kind": "timestamp",
+        "hasDefault": true
+      },
+      "expires_at": {
+        "kind": "timestamp"
+      },
+      "revealed_at": {
+        "kind": "timestamp",
+        "hasDefault": true,
+        "nullable": true
+      }
+    },
+    "relations": []
+  },
   "vps_instances": {
     "pk": [
       "id"
@@ -6195,6 +6241,50 @@ export const SCHEMA_META: SchemaMeta = {
         "nullable": true
       },
       "firewall_id": {
+        "kind": "text",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "started_by": {
+        "kind": "uuid",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "started_at": {
+        "kind": "timestamp",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "setup_status": {
+        "kind": "text",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "setup_message": {
+        "kind": "text",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "setup_at": {
+        "kind": "timestamp",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "plan_check": {
+        "kind": "text",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "divergence": {
+        "kind": "text",
+        "hasDefault": true,
+        "nullable": true
+      },
+      "monarx": {
+        "kind": "bool",
+        "hasDefault": true
+      },
+      "match_kind": {
         "kind": "text",
         "hasDefault": true,
         "nullable": true

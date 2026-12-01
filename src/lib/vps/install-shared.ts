@@ -151,7 +151,7 @@ export function vpsClientState(x: { payment_status?: string | null; service_stat
   if (x.provisioning_status === 'failed') return 'intervention'
   // Activação manual planeada («Tarefa da equipa…»): o cliente não precisa de agir. Resultado por confirmar,
   // VM com problema ou configuração falhada: intervenção (da equipa; o cliente pode pedir suporte).
-  if (x.provisioning_status === 'manual_required') return /^Tarefa da equipa/.test(x.provisioning_error ?? '') ? 'preparing' : 'intervention'
+  if (x.provisioning_status === 'manual_required') return /^(Tarefa da equipa|Pagamento validado\. Aguarda)/.test(x.provisioning_error ?? '') ? 'preparing' : 'intervention'
   return 'preparing'
 }
 /** Mensagem de «escolher mais tarde» (serviço pago à espera da escolha do cliente). */

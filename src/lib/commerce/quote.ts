@@ -58,7 +58,9 @@ export interface QuoteLine {
 
 /** VPS: escolhas aceites (localização, instalação e licença) guardadas no carrinho e em order_items.options. */
 export interface VpsLineOptions {
-  location?: { id: string; label: string } | null
+  location?: { id: string; label: string; country?: string | null } | null
+  /** Instantâneo do que foi vendido (IDs técnicos + nomes): permite à equipa ativar sem voltar a perguntar ao cliente. */
+  plan?: { slug: string; name: string; productId: string; providerProductId: string | null; providerItemId: string | null; cycle: string; months: number; specs?: unknown }
   image?: { id: string; label: string; category?: string; name?: string; version?: string | null; includedOs?: string | null; license?: { type: 'included' | 'paid'; monthlyKz: number; total: number } } | null
   /** «Escolher mais tarde»: a instalação é escolhida em «Os meus VPS» depois do pagamento. */
   later?: boolean
@@ -215,11 +217,11 @@ export async function quoteCart(input: CartLineInput[], opts: QuoteOptions = {})
     // Produto
     const slug = String((raw as { slug?: string })?.slug ?? '')
     const cycle = (raw as { cycle?: Cycle })?.cycle as Cycle
-    const [prod] = await rows(db, 'SELECT id, slug, name, active, sale_status, service_type, provisioning, quantity_unit, max_quantity, base_monthly_price, category, subcategory, plan_specs FROM products WHERE slug = ?', [slug])
+    const [prod] = await rows(db, 'SELECT id, slug, name, active, sale_status, service_type, provisioning, quantity_unit, max_quantity, base_monthly_price, category, subcategory, plan_specs, provider_product_id FROM products WHERE slug = ?', [slug])
     const base: QuoteLine = { index, type: 'product', slug, name: prod?.name ?? slug, serviceType: prod?.service_type ?? 'other', provisioning: prod?.provisioning, quantity: 1, unitPrice: 0, lineTotal: 0, renewalPrice: 0, cycle, quantityUnit: prod?.quantity_unit ?? null, maxQuantity: Number(prod?.max_quantity ?? 1) }
     if (!prod || !prod.active) { lines.push({ ...base, error: err('product_not_found') }); continue }
     base.productId = prod.id
-    const priceRows = await rows(db, 'SELECT cycle, months, price, renewal_price, discount_pct, renewal_discount_pct, provider_renewal_minor, provider_currency FROM product_prices WHERE product_id = ? AND active = 1 ORDER BY months', [prod.id])
+    const priceRows = await rows(db, 'SELECT cycle, months, price, renewal_price, discount_pct, renewal_discount_pct, provider_renewal_minor, provider_currency, provider_item_id FROM product_prices WHERE product_id = ? AND active = 1 ORDER BY months', [prod.id])
     base.cycles = priceRows.map(c => ({ cycle: c.cycle, months: Number(c.months), price: Number(c.price), renewal: Number(c.renewal_price), discount: Number(c.discount_pct ?? 0), renewalDiscount: Number(c.renewal_discount_pct ?? 0) }))
     // VPS (Servidor VPS): só os ciclos à venda; um carrinho antigo com um ciclo retirado pede outro período
     const serverVps = prod.category === 'vps' && !prod.subcategory
@@ -258,12 +260,13 @@ export async function quoteCart(input: CartLineInput[], opts: QuoteOptions = {})
     // VPS (/servidor-vps): localização e instalação (sistema, painel ou aplicação), validadas contra as opções activas
     // e a compatibilidade com o plano e a localização. Licença paga: preço mensal × meses, somado à linha e à renovação.
     if (prod.category === 'vps' && !prod.subcategory) {
-      let specs: { ramGb?: number | null } = {}
+      let specs: Record<string, unknown> & { ramGb?: number | null } = {}
       try { specs = (typeof prod.plan_specs === 'string' ? JSON.parse(prod.plan_specs) : prod.plan_specs) ?? {} } catch { /* sem especificações */ }
       const avail = await vpsOptions({ slug: prod.slug, ramGb: specs.ramGb ?? null })
       const want = ((raw as { options?: { location?: string; image?: string; later?: boolean; hostname?: string; sshKey?: string; addons?: string[] } }).options ?? {})
       const loc = avail.locations.length ? (want.location ? avail.locations.find(o => o.id === String(want.location)) ?? undefined : null) : null
-      if (loc === undefined) { lines.push({ ...base, error: err('options_invalid') }); continue }
+      const names = async () => { try { const { loadVpsSettings } = await import('@/lib/vps/settings'); const st = await loadVpsSettings(); return { loc: st.locations.find(l => String(l.id) === String(want.location))?.label ?? null, img: st.images.find(i => String(i.id) === String(want.image))?.label ?? null } } catch { return { loc: null, img: null } } }
+      if (loc === undefined) { const n = await names(); lines.push({ ...base, error: { code: 'options_invalid', message: `A localização${n.loc ? ` «${n.loc}»` : ''} escolhida já não está disponível. Reveja o pedido e escolha outra localização.` } }); continue }
       if (avail.locations.length && !loc) { lines.push({ ...base, error: err('options_required') }); continue }
       let img: (typeof avail.images)[number] | null = null
       // Sem opções activas no painel: a encomenda segue sem instalação escolhida (tarefa manual), como antes
@@ -273,8 +276,8 @@ export async function quoteCart(input: CartLineInput[], opts: QuoteOptions = {})
         } else if (!want.image) { if (avail.images.length) { lines.push({ ...base, error: err('options_required') }); continue } }
         else {
           img = avail.images.find(o => o.id === String(want.image)) ?? null
-          if (!img) { lines.push({ ...base, error: err((await allVpsImages()).some(o => o.id === String(want.image)) ? 'image_incompatible' : 'options_invalid') }); continue }
-          if (loc && img.locations.length && !img.locations.includes(loc.id)) { lines.push({ ...base, error: err('image_incompatible') }); continue }
+          if (!img) { const n = await names(); const known = (await allVpsImages()).some(o => o.id === String(want.image)); lines.push({ ...base, error: { code: known ? 'image_incompatible' : 'options_invalid', message: known ? `O sistema${n.img ? ` «${n.img}»` : ''} já não está disponível${loc ? ` em ${loc.label}` : ''} ou neste plano. Reveja o pedido e escolha outro sistema.` : `O sistema${n.img ? ` «${n.img}»` : ''} escolhido já não está disponível. Reveja o pedido e escolha outro.` } }); continue }
+          if (loc && img.locations.length && !img.locations.includes(loc.id)) { lines.push({ ...base, error: { code: 'image_incompatible', message: `O sistema «${img.label}» não está disponível em ${loc.label}. Reveja o pedido: escolha outra localização ou outro sistema.` } }); continue }
         }
       }
       // Cloud VPS: hostname, chave pública SSH (acesso inicial sem senha) e extras — validados aqui (nunca senhas)
@@ -293,8 +296,10 @@ export async function quoteCart(input: CartLineInput[], opts: QuoteOptions = {})
       const extra = addons.reduce((t, a) => t + a.total, 0)
       const lic = img && img.license.type === 'paid' ? Math.round(img.license.monthlyKz * c.months * 100) / 100 : 0
       if (lic + extra > 0) Object.assign(base, { unitPrice: round2(c.price + lic + extra), lineTotal: round2((c.price + lic + extra) * qty), renewalPrice: round2((c.renewal + lic + extra) * qty), listTotal: base.listTotal != null ? round2(base.listTotal + (lic + extra) * qty) : null })
+      const prRow = priceRows.find(x => x.cycle === cycle)
       if (loc || img || (want.later && avail.images.length) || hostname || sshKey || addons.length) base.options = {
         location: loc,
+        plan: { slug: prod.slug, name: prod.name, productId: prod.id, providerProductId: (prod as any).provider_product_id ?? null, providerItemId: prRow?.provider_item_id ?? null, cycle, months: c.months, specs: specs ?? null },
         image: img ? { id: img.id, label: img.label, category: img.category, name: img.name, version: img.version, includedOs: img.includedOs, license: { type: img.license.type, monthlyKz: img.license.monthlyKz, total: lic } } : null,
         ...(want.later && !img && avail.images.length ? { later: true } : {}),
         ...(hostname ? { hostname } : {}), ...(sshKey ? { sshKey } : {}), ...(addons.length ? { addons } : {}),

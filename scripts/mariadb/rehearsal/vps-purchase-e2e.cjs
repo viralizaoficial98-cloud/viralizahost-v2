@@ -97,11 +97,14 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
       v.status op, v.provider_vm_id vm, v.attempts, v.request, v.client_ref, v.expected_cost_minor, v.cost_limit_minor FROM services s JOIN orders o ON o.id = s.order_id
       LEFT JOIN vps_provider_orders v ON v.service_id = s.id WHERE s.order_id = ? AND s.service_type = 'vps'`, [orderId])
   const purchasesFor = async svc => { const st = await mockStats(); return st.vpsPurchases[JSON.parse(svc.request ?? '{}').hostname] ?? 0 }
+  // Validar o pagamento já não compra: «Iniciar ativação» é a acção explícita (sem senha: o cliente define o acesso)
+  const activate = async orderId => { const sv = await one("SELECT id FROM services WHERE order_id = ? AND service_type = 'vps'", [orderId]); return adminAct({ action: 'vps_start_activation', serviceId: sv.id, confirm: true }) }
   const buyAndApprove = async (s, slug, cycle = 'monthly') => {
     const q = await quote(s, [vpsLine(slug, cycle)])
     const r = await placeOrder(s, [vpsLine(slug, cycle)], q?.quote?.total)
     const id = r.json?.order?.id
     const a = await adminAct({ action: 'approve', orderId: id })
+    await activate(id)
     return { id, approve: a.json }
   }
   const waitActive = async (svcId, tries = 8) => { for (let i = 0; i < tries; i++) { const r = await adminAct({ action: 'vps_reconcile', serviceId: svcId }); if (r.json?.result?.status === 'active') return r.json.result; await sleep(1000) } return null }
@@ -411,6 +414,7 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
     p.answers.push(true)
     // Concorrência: clique + duas aprovações em paralelo pela API
     await Promise.all([card.getByTestId('approve-payment').click(), adminAct({ action: 'approve', orderId: mainOrder }), adminAct({ action: 'approve', orderId: mainOrder })])
+    await sleep(500); await Promise.all([activate(mainOrder), activate(mainOrder)])
     await p.locator('[role=status]').filter({ hasText: /Pagamento confirmado|confirmad/ }).waitFor({ timeout: 15000 }).catch(() => {})
     sv = await svcOf(mainOrder)
     const st1 = await mockStats()
@@ -420,7 +424,7 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
     ok(sent && JSON.stringify(Object.keys(sent).sort()) === JSON.stringify(['item_id', 'payment_method_id', 'setup']) && JSON.stringify(Object.keys(sent.setup).sort()) === JSON.stringify(['data_center_id', 'hostname', 'template_id']),
       `só o produto e os parâmetros necessários: ${JSON.stringify(sent)}`)
     ok(sent.item_id === 'hostingercom-vps-kvm2-usd-12m' && sent.payment_method_id === 7001 && String(sent.setup.data_center_id) === LOC && String(sent.setup.template_id) === IMG, 'item do ciclo de 1 ano, método da conta, Lisboa e Ubuntu')
-    ok(!/ensaio\.test|cliente|comprovativo|@/i.test(JSON.stringify(sent).replace(/srv\.ensaio\.test/, '')) && !st1.vpsPasswordSent, 'sem e-mail, nome, comprovativo nem palavra-passe do cliente no pedido')
+    ok(!/ensaio\.test|cliente|comprovativo|@/i.test(JSON.stringify(sent).replace(/srv\.ensaio\.test/, '')) && (st1.vpsPasswordSent ?? 0) === (st0.vpsPasswordSent ?? 0), 'sem e-mail, nome, comprovativo nem palavra-passe do cliente no pedido')
     ok(Number(sv.expected_cost_minor) === 8388 && Number(sv.cost_limit_minor) === Math.ceil(8388 * 1.1), `custo esperado e limite guardados (${sv.expected_cost_minor} / ${sv.cost_limit_minor} cêntimos USD)`)
     ok(['submitted', 'active'].includes(sv.op) && sv.vm, `operação registada com a VM ${sv.vm} (${sv.op})`)
     await p.reload({ waitUntil: 'domcontentloaded' }); card = p.locator(`#order-${sv.order_number}`); await card.waitFor()
@@ -464,7 +468,7 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
     s0 = await mockStats()
     o = await buyAndApprove(c1, created.slug)
     sv = await svcOf(o.id)
-    ok(sv.ps === 'manual_required' && sv.op === 'unknown' && /por confirmar/.test(sv.pe), `sem resposta → revisão manual («${sv.pe.slice(0, 70)}…»)`)
+    ok(sv.ps === 'manual_required' && sv.op === 'unknown' && /por confirmar|Várias subscrições|subscri/.test(sv.pe), `sem resposta → revisão manual («${sv.pe.slice(0, 70)}…»)`)
     await adminAct({ action: 'provision', serviceId: sv.id }); await adminAct({ action: 'vps_reconcile', serviceId: sv.id })
     r = await adm.req('/api/cron/vps-sync', { headers: { authorization: `Bearer ${process.env.CRON_SECRET}` } })
     ok(r.status === 200 && Array.isArray(r.json?.results), `cron de conciliação (${r.json?.results?.length} operação(ões) em aberto)`)
@@ -516,6 +520,7 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
     const ids = [oa.json?.order?.id, ob.json?.order?.id]
     ok(ids[0] && ids[1] && ids[0] !== ids[1], 'duas encomendas iguais (itens distintos)')
     await Promise.all(ids.flatMap(id => [adminAct({ action: 'approve', orderId: id }), adminAct({ action: 'approve', orderId: id })]))
+    await Promise.all(ids.flatMap(id => [activate(id), activate(id)]))
     const svs = await Promise.all(ids.map(svcOf))
     await Promise.all(svs.flatMap(x => [adminAct({ action: 'provision', serviceId: x.id }), adminAct({ action: 'vps_reconcile', serviceId: x.id })]))
     const s1 = await mockStats()

@@ -213,7 +213,7 @@ const hide = p => p.addStyleTag({ content: '[data-floating]{display:none!importa
     r = await adm.req('/api/admin/orders', { method: 'POST', body: { action: 'approve', orderId: rq.order_id } })
     rq = await one('SELECT * FROM vps_requests WHERE id = ?', [rq.id])
     let svc = await one('SELECT * FROM services WHERE id = ?', [rq.service_id])
-    ok(r.status === 200 && rq.status === 'paid' && svc.provisioning_status === 'manual_required' && /aguarda a autorização de aquisição/.test(svc.provisioning_error), 'pagamento confirmado (Financeiro) → «Pago», sem compra', { rq: rq.status, svc: svc.provisioning_error })
+    ok(r.status === 200 && rq.status === 'paid' && svc.provisioning_status === 'manual_required' && /Aguarda «Iniciar ativação»/.test(svc.provisioning_error), 'pagamento confirmado (Financeiro) → «Pago», sem compra', { rq: rq.status, svc: svc.provisioning_error })
     ok((await stats()).vpsPurchaseCalls === before.vpsPurchaseCalls, 'nenhuma compra no fornecedor antes da autorização')
     r = await reqAct(rq.id, 'authorize_purchase', { confirmText: 'sim' }); ok(r.status === 400, 'autorização exige o texto exacto')
     r = await reqAct(rq.id, 'authorize_purchase', { confirmText: 'AUTORIZO AQUISICAO' })
@@ -225,7 +225,7 @@ const hide = p => p.addStyleTag({ content: '[data-floating]{display:none!importa
     rq = await one('SELECT * FROM vps_requests WHERE id = ?', [rq.id])
     const op1 = await one('SELECT * FROM vps_provider_orders WHERE service_id = ?', [rq.service_id])
     ok(svc.provisioning_status === 'active' && rq.status === 'active' && op1.access_method === 'ssh_key' && op1.access_configured_at, 'entregue: VPS activo, acesso por chave SSH', { svc: svc.provisioning_status, rq: rq.status, op: op1.access_method })
-    ok(op1.client_hostname === `app-${RND}.cliente.ao` && (await stats()).hostnames >= 1, 'hostname do cliente aplicado após a entrega')
+    ok(op1.client_hostname === `app-${RND}.cliente.ao` && st.vpsLastBody?.setup?.hostname === `app-${RND}.cliente.ao`, 'hostname do cliente enviado na própria compra (setup) e registado')
     r = await adm.req('/api/admin/orders', { method: 'POST', body: { action: 'approve', orderId: rq.order_id } })
     ok(r.json?.payment === 'already_paid' && (await stats()).vpsPurchaseCalls === st.vpsPurchaseCalls, 'pagamento repetido → nada comprado de novo')
     r = await reqAct(rq.id, 'authorize_purchase', { confirmText: 'AUTORIZO AQUISICAO' }); ok(r.status === 409, 'autorizar de novo → recusado')
@@ -260,7 +260,7 @@ const hide = p => p.addStyleTag({ content: '[data-floating]{display:none!importa
     fr = await toPaid(cheapLimit)
     r = await reqAct(fr.id, 'authorize_purchase', { confirmText: 'AUTORIZO AQUISICAO' })
     svc = await one('SELECT * FROM services WHERE id = ?', [fr.service_id])
-    ok(/acima do limite/.test(svc.provisioning_error) && !(await one('SELECT id FROM vps_provider_orders WHERE service_id = ?', [fr.service_id])), 'custo acima do limite do plano → nada comprado', svc.provisioning_error)
+    ok(/acima do limite/.test(svc.provisioning_error) && !(await one('SELECT id FROM vps_provider_orders WHERE service_id = ? AND provider_order_id IS NOT NULL', [fr.service_id])), 'custo acima do limite do plano → nada comprado', svc.provisioning_error)
     await cv({ action: 'save_cloud', spendLimitMonthlyMinor: 100 })
     fr = await toPaid(kvm2)
     const cSpend = (await stats()).vpsPurchaseCalls
@@ -376,7 +376,7 @@ const hide = p => p.addStyleTag({ content: '[data-floating]{display:none!importa
       await p.goto(`${BASE}/servidor-vps/configurar?plano=${kvm2.slug}`, { waitUntil: 'domcontentloaded' })
       await p.locator('[data-testid=cfg-image][data-id="1210"]').click(); await p.getByTestId('cfg-total').waitFor({ timeout: 15000 })
       if (name === 'desktop') ok(/Adicionar ao carrinho/.test(await p.getByTestId('cfg-submit').innerText()), 'automático: «Adicionar ao carrinho»')
-      await p.getByTestId('cfg-submit').click(); await p.waitForURL('**/carrinho', { timeout: 20000 })
+      await p.getByTestId('cfg-submit').click(); await p.waitForURL(/\/checkout\//, { timeout: 20000 }); await p.goto(`${BASE}/carrinho`, { waitUntil: 'domcontentloaded' })
       await p.getByTestId('finalize').waitFor({ timeout: 15000 }); await hide(p); await p.waitForTimeout(500)
       ok(await overflow(p) <= 1, `${name}: carrinho sem deslocamento horizontal`)
       await p.screenshot({ path: `${OUT}/${name === 'desktop' ? 20 : 30}-carrinho-${name}.png`, fullPage: true })
@@ -401,7 +401,7 @@ const hide = p => p.addStyleTag({ content: '[data-floating]{display:none!importa
     ;({ ctx, p } = await ctxFor(b, IPHONE, c2.cookie))
     await p.goto(`${BASE}/servidor-vps/configurar?plano=${kvm2.slug}`, { waitUntil: 'domcontentloaded' })
     await p.locator('[data-testid=cfg-image][data-id="1210"]').click(); await p.getByTestId('cfg-total').waitFor({ timeout: 15000 })
-    await p.getByTestId('cfg-submit').click(); await p.waitForURL('**/carrinho', { timeout: 20000 })
+    await p.getByTestId('cfg-submit').click(); await p.waitForURL(/\/checkout\//, { timeout: 20000 }); await p.goto(`${BASE}/carrinho`, { waitUntil: 'domcontentloaded' })
     await p.getByTestId('finalize').click(); await p.waitForURL('**/checkout/pagamento', { timeout: 20000 }); await p.getByTestId('summary-total').waitFor(); await hide(p)
     ok(await overflow(p) <= 1, 'iphone: checkout sem deslocamento horizontal')
     await p.screenshot({ path: `${OUT}/31-checkout-iphone.png`, fullPage: true })
@@ -420,7 +420,11 @@ const hide = p => p.addStyleTag({ content: '[data-floating]{display:none!importa
     ok(true, 'comprovativos: pesquisa pelo número da encomenda')
     await p.getByTestId('approve-payment').first().click()
     await p.locator('[role=status]').filter({ hasText: /Pagamento confirmado|confirmad/ }).waitFor({ timeout: 20000 })
-    ok((await stats()).vpsPurchaseCalls === cAuto + 1, 'automático: pagamento confirmado → compra automática (uma)')
+    ok((await stats()).vpsPurchaseCalls === cAuto, 'automático: pagamento confirmado NÃO compra (a compra só começa em «Iniciar ativação»)')
+    { const sid = (await one('SELECT id FROM services WHERE order_id = ?', [autoOrder])).id
+      const go = await Promise.all([1, 2].map(() => adm.req('/api/admin/orders', { method: 'POST', body: { action: 'vps_start_activation', serviceId: sid, confirm: true } })))
+      ok(go.filter(g => g.status === 200).length >= 1, '«Iniciar ativação» (confirmação expressa) → compra automática (uma)', go.map(g => g.status)) }
+    ok((await stats()).vpsPurchaseCalls === cAuto + 1, 'automático: duas ativações em paralelo → uma só compra')
     await hide(p); await p.screenshot({ path: `${OUT}/25-admin-pagamento-confirmado-desktop.png`, fullPage: false })
     const autoSvc = (await one('SELECT id FROM services WHERE order_id = ?', [autoOrder])).id
     await p.goto(`${BASE}/admin/cloud-vps/aprovisionamento`, { waitUntil: 'domcontentloaded' }); await p.getByTestId('cv-provisioning').waitFor({ timeout: 20000 }); await p.waitForTimeout(900)
@@ -464,6 +468,8 @@ const hide = p => p.addStyleTag({ content: '[data-floating]{display:none!importa
       const liveOrder = r.json?.order?.id
       const cLive = (await stats()).vpsPurchaseCalls
       await adm.req('/api/admin/orders', { method: 'POST', body: { action: 'approve', orderId: liveOrder } })
+      const liveSvc = (await one('SELECT id FROM services WHERE order_id = ?', [liveOrder])).id
+      await adm.req('/api/admin/orders', { method: 'POST', body: { action: 'vps_start_activation', serviceId: liveSvc, confirm: true } })
       const ls = await one('SELECT provisioning_status, provisioning_error FROM services WHERE order_id = ?', [liveOrder])
       ok((await stats()).vpsPurchaseCalls === cLive && ls?.provisioning_status === 'manual_required' && /VPS_LIVE_PURCHASES/.test(ls.provisioning_error ?? ''), `produção sem VPS_LIVE_PURCHASES: pago mas NADA comprado → tratamento manual («${String(ls?.provisioning_error ?? '').slice(0, 70)}…»)`)
       await cv({ action: 'save_cloud', mode: 'request_only' })

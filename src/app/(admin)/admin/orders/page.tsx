@@ -5,12 +5,14 @@ import { Check, ExternalLink, FlaskConical, Loader2, RefreshCw, RotateCcw, X } f
 import { HostingerRegisterDialog } from '@/components/admin/HostingerRegisterDialog'
 import { PAYMENT_STATUS, TONE_CLASS, activationState, domainState, kz } from '@/lib/commerce/status'
 import { describeVpsOptions } from '@/lib/vps/install-shared'
+import { VpsActivationPanel } from '@/components/admin/VpsActivationPanel'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Service = { id: string; order_item_id: string; service_name: string; service_type: string; provisioning_status: string; provisioning_error: string | null; provisioning_attempts: number; external_ref: string | null; domain: string | null; activation_source: string | null
   registrar_op?: { provider: string; status: string; provider_status: string | null; provider_order_id: string | null; ns_status: string | null; dns_status: string | null; cost_amount: number | null; cost_currency: string | null } | null
   /** Calculado no servidor com a configuração actual do registrador. */
   hostinger?: { eligible: boolean; reason: string | null } | null
+  vps?: any
   vps_op?: { mode: string; status: string; item_id: string; expected_cost_minor: number | null; cost_limit_minor: number | null; currency: string | null; provider_vm_id: string | null; provider_order_id: string | null; provider_subscription_id: string | null; provider_status: string | null; ipv4: string | null; attempts: number; message: string | null; events: { event: string; detail: string | null; at: string }[] } | null }
 type Order = {
   id: string; order_number: string | null; created_at: string; paid_at: string | null; status: string; payment_status: string; activation_status: string; hold_reason?: string | null
@@ -311,6 +313,7 @@ function OrdersInner() {
                       })}
                     </tbody>
                   </table>
+                  {o.services.filter(sv => sv.service_type === 'vps' && sv.vps).map(sv => <VpsActivationPanel key={sv.id} s={sv} order={o} act={act} acting={acting} />)}
                   {!!o.domain_events?.length && (
                     <details className="mt-3 text-xs" data-testid="domain-history">
                       <summary className="cursor-pointer font-bold text-[#555]">Histórico do domínio ({o.domain_events.length})</summary>
