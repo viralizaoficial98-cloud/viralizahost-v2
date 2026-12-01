@@ -240,7 +240,8 @@ export async function reconcileVps(serviceId: string, actor: string | null = nul
       const byHost = req.hostname ? allVms.find(v => v.hostname === req.hostname) : null
       const bySub = op.provider_subscription_id ? allVms.find(v => v.subscription_id === op.provider_subscription_id) : null
       vm = byHost ?? bySub ?? null
-      if (vm) kind = bySub && !byHost ? 'subscription' : 'hostname'
+      // Uma subscrição achada por pesquisa (heurística) continua «heurística»: a VM dela exige «Concluir configuração»
+      if (vm) kind = bySub && !byHost ? (op.match_kind === 'heuristic' ? 'heuristic' : 'subscription') : 'hostname'
     }
     // Infraestrutura protegida, interna ou de outro serviço/cliente nunca é associada
     if (vm && await isProtectedVm(vm.id)) {

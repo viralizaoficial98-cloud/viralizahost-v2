@@ -96,7 +96,7 @@ Reversão: reverter o código. As colunas e a tabela novas são aditivas e podem
 
 ## 6. Testes (simulador)
 
-`scripts/mariadb/rehearsal/vps-delivery-e2e.cjs` (77 verificações), contra `mock-hostinger.mjs`:
+`scripts/mariadb/rehearsal/vps-delivery-e2e.cjs` (96 verificações), contra `mock-hostinger.mjs`:
 
 - percurso completo e permissões nas chamadas diretas à API;
 - pagamento pendente, comprovativo e validado sem ativação: nada comprado;
@@ -104,7 +104,8 @@ Reversão: reverter o código. As colunas e a tabela novas são aditivas e podem
 - compra com HTTP 500 e VM em `initial`;
 - compra com HTTP 500 e subscrição sem VM, depois «Concluir configuração»;
 - VM existente por configurar;
-- item incompatível com o plano (caso NVMe 4 → KVM 2), com bloqueio antes da compra;
+- item realmente incompatível com os recursos vendidos (4 vCPU / 16 GB / 200 GB num KVM 2), com bloqueio antes da compra;
+- **caso real:** «VPS NVMe 4» = KVM 2 (2 / 8 / 100 / 8 TB), SKU `hostingercombr-vps-kvm2-brl-1y`, Campinas, AlmaLinux 9. A verificação passa mesmo com nomes diferentes. HTTP 500 com subscrição, subscrição sem VM com motivo, VM `initial` com ID confirmado e «Concluir configuração». AlmaLinux 9 indisponível pede aprovação antes de trocar para o 10. Com o AlmaLinux 9 disponível, configura sem aprovação;
 - AlmaLinux 9 → 10 com aprovação;
 - VM protegida e VM de outro cliente;
 - senha mostrada uma só vez e sem fugas;
@@ -120,19 +121,28 @@ O simulador ganhou estes controlos (todos só de ensaio):
 
 As suítes antigas (`vps-purchase`, `vps-install`, `cloud-vps`) passaram a chamar «Iniciar ativação» depois de validar o pagamento, porque validar já não compra.
 
-## 7. Retomar a encomenda VH-ORD-202612-0001 (NVMe 4, Campinas, AlmaLinux 9)
+## 7. Retomar a encomenda VH-ORD-202612-0001 (VPS NVMe 4, Campinas, AlmaLinux 9, ciclo anual)
 
-Situação conhecida: foi enviado o item `hostingercombr-vps-kvm2-brl-1y`, a Hostinger respondeu HTTP 500 e ficou no hPanel uma subscrição **KVM 2** com configuração pendente. O plano vendido (NVMe 4, 4 vCPU / 16 GB / 200 GB) não corresponde a um KVM 2 (2 / 8 / 100).
+**Correspondência comercial:** «VPS NVMe 4» na ViralizaHost é «KVM 2» na Hostinger: 2 vCPU, 8 GB de RAM, 100 GB NVMe e 8 TB de tráfego. O SKU esperado para o ciclo anual é `hostingercombr-vps-kvm2-brl-1y`. O item enviado estava, portanto, **certo**.
 
-**Não repetir a compra e não usar o botão de nova tentativa até concluir os passos 1 a 4.**
+A validação (`checkPlanMapping` antes de comprar, `checkBoughtMatches` depois) **nunca compara nomes**. Compara o mapeamento comercial (o item pertence ao produto associado ao plano), os recursos (vCPU, RAM, disco e tráfego) e o ciclo (12 meses). O nome «KVM 2» da subscrição contra «VPS NVMe 4» do plano não gera divergência. O ensaio `vps-delivery-e2e.cjs`, secção 9b, cobre este caso.
 
-1. Publicar o PR depois de revisto. Correr a migração 25 com `--dry-run` e depois a real. A operação existente fica como iniciada e «por confirmar», sem perder os identificadores.
-2. Em **Pedidos → Encomendas → VH-ORD-202612-0001**, carregar em **«Consultar Hostinger»**. A reconciliação procura a subscrição recente. Se for única, compara os recursos e a duração com o plano vendido e mostra a **divergência de recursos** (KVM 2 ≠ NVMe 4). Nada é configurado nem comprado.
-3. Corrigir o mapeamento do plano NVMe 4 para o item KVM 4 de 1 ano em **Cloud VPS → Planos e preços**. A verificação plano → item recusa mapeamentos incorretos.
-4. Decisão da equipa, com o cliente:
-   - **Manter o KVM 2** (o cliente aceita menos recursos): aprovar a divergência de recursos (motivo + «ACEITO A DIVERGENCIA») e usar **«Concluir configuração»**.
-   - **Entregar o NVMe 4:** cancelar ou reembolsar a subscrição KVM 2 no hPanel. Depois, verificado no hPanel, usar «Confirmar que nada foi comprado» e **«Iniciar ativação»** com o item correto. A compra autoriza-se com o `VPS_LIVE_PURCHASES` da produção, o limite de custo e a confirmação expressa.
-5. **AlmaLinux 9:** se o template deixou de existir, a Hostinger sugere o 10. O painel mostra a divergência de sistema, e só avança se o administrador a aprovar escolhendo o template.
+Situação conhecida: foi enviado `hostingercombr-vps-kvm2-brl-1y`, a Hostinger respondeu HTTP 500 e ficou no hPanel uma subscrição KVM 2 com a configuração pendente.
+
+**Não iniciar nova compra.** Nenhum passo abaixo compra. Se «Iniciar ativação» for usado por engano, o sistema recusa (409), porque já existe uma operação.
+
+1. Publicar o PR depois de revisto. Correr a migração 25 com `--dry-run` e depois a real. A operação existente passa a «iniciada» e «por confirmar». Os identificadores do fornecedor ficam como estavam.
+2. Em **Pedidos → Encomendas → VH-ORD-202612-0001**, carregar em **«Consultar Hostinger»**. A reconciliação:
+   - procura a subscrição recente do catálogo VPS que ainda não esteja reclamada por outra operação (se houver várias, pede revisão manual e não escolhe);
+   - confirma que os recursos e o ciclo coincidem com o vendido. Para o KVM 2 anual coincidem, por isso **não há divergência**;
+   - se a API ainda não expõe uma VM utilizável (configuração pendente no hPanel), mostra o motivo («subscrição … sem VM utilizável»). Basta consultar de novo mais tarde.
+3. Quando existir uma VM da subscrição, com **ID confirmado** e em estado `initial`, o painel mostra **«Concluir configuração»**. Como a subscrição foi encontrada por pesquisa (não por resposta nem por hostname), a configuração nunca é automática: exige este clique e a confirmação.
+   - Em alternativa, depois de conferir a VM no hPanel, associar pelo ID com **«Associar VPS…»**. Esta ação recusa VMs protegidas, internas ou ligadas a outro cliente.
+4. «Concluir configuração» envia o `setup` com os dados da encomenda: **Campinas** (centro de dados), **AlmaLinux 9** (template), hostname e chaves SSH. A senha inicial, se o administrador quiser definir uma, é pedida na ativação. Se a operação não a tiver, o cliente define o acesso em «Os meus VPS».
+5. **AlmaLinux 9 indisponível:** o sistema não troca a versão sozinho. Pára antes de configurar, mostra o contratado («AlmaLinux 9») e o que a Hostinger oferece (por exemplo AlmaLinux 10), e pede aprovação expressa. A aprovação exige o template escolhido, um motivo e o texto «ACEITO A DIVERGENCIA». Só depois de aprovada a configuração segue. Convém confirmar com o cliente antes.
+6. Com a VM em `running`, o serviço fica ativo e associado ao cliente, e aparece em «Os meus VPS».
+
+Se o passo 2 apontar uma divergência real (recursos ou ciclo diferentes do vendido), nada é configurado. Nesse caso a decisão é da equipa, com o cliente: aprovar a divergência ou tratar a subscrição no hPanel.
 
 ## 8. Limitações da API Hostinger (v3.9.2)
 
@@ -140,3 +150,18 @@ Situação conhecida: foi enviado o item `hostingercombr-vps-kvm2-brl-1y`, a Hos
 - HTTP 202 significa «pagamento em processamento».
 - A senha gerada não é devolvida: por isso a senha inicial é definida pela ViralizaHost e entregue pelo mecanismo cifrado.
 - Uma subscrição pode existir sem uma VM utilizável durante algum tempo. O estado é mostrado e permite nova consulta.
+
+## 9. Capturas
+
+Em `docs/capturas/vps-venda-entrega/`:
+
+- `checkout-00-configurador.png`, `checkout-01-pagamento.png`: configurador e checkout, com resumo, total e método de pagamento.
+- `admin-01-encomenda-pronta-para-ativacao.png`, `admin-02-iniciar-ativacao.png`, `admin-03-encomenda-ativa.png`, `admin-04-tarefas-vps.png`: encomenda no painel.
+- `cliente-01-vps-credenciais.png`: Área do Cliente, com as credenciais mostradas uma só vez.
+
+## 10. Regressão completa (`run-all.sh`, simulador)
+
+Todas as suítes passam, exceto:
+
+- `purchase-flows-e2e.cjs`, passo 8 («VPS sem domínio»): procura `#planos a[href^="/comprar/vps-"]`, mas o botão do plano abre o configurador Cloud VPS desde uma missão anterior. `src/app/servidor-vps` não foi alterado por este PR, por isso a falha não vem desta alteração. Fica por adaptar, fora do âmbito.
+- `hostinger-activation-e2e.cjs` falhou uma vez na corrida completa e passou 23/23 ao repetir isoladamente. É o registrador de domínios, sem relação com VPS.
