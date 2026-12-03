@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireAdminRole } from '@/lib/api/require-admin'
 import { getPool } from '@/lib/db/pool'
-import { FlowError, OWNER_LABEL, applyNameservers, checkDns, completeSetup, linkRegistered, preview, purchase, reconcile, releaseAfterReview, saveOwner } from '@/lib/registrar/hostinger-flow'
+import { randomUUID } from 'node:crypto'
+import { FlowError, OWNER_LABEL, applyNameservers, checkDns, completeSetup, linkRegistered, preview, purchase, reconcile, releaseAfterReview, saveOwner, validateOwner } from '@/lib/registrar/hostinger-flow'
 
 export const dynamic = 'force-dynamic'
 
@@ -36,6 +37,7 @@ export async function POST(req: NextRequest) {
       case 'nameservers': r = await applyNameservers(serviceId, adminId); break
       case 'release': r = await releaseAfterReview(serviceId, String(b.note ?? ''), adminId); break
       case 'dns': { const d = await checkDns(serviceId); r = { ok: d.status === 'confirmed', outcome: d.status, message: d.status === 'confirmed' ? 'Delegação DNS confirmada.' : `DNS pendente${d.found.length ? ` (responde: ${d.found.join(', ')})` : ''}.` }; break }
+      case 'validate': r = await validateOwner(serviceId, adminId); break
       case 'owner': await saveOwner(serviceId, b.owner ?? {}, adminId); r = { ok: true, outcome: 'saved', message: 'Dados do titular guardados.' }; break
       default: return NextResponse.json({ error: 'Acção inválida.' }, { status: 400 })
     }
@@ -43,7 +45,9 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ...r, preview: r.preview ?? await preview(serviceId).catch(() => undefined) })
   } catch (e) {
     if (e instanceof FlowError) return NextResponse.json({ error: e.message, ...e.extra }, { status: e.status })
-    console.error('[registrar/hostinger]', b.action, (e as Error).message)
-    return NextResponse.json({ error: 'Falha inesperada: nenhuma compra foi repetida. Consulte o estado.' }, { status: 500 })
+    // Falha desconhecida: ao administrador só chega uma mensagem curta com a referência; o detalhe técnico (sanitizado) fica no registo do servidor
+    const incident = randomUUID().slice(0, 8)
+    console.error('[registrar/hostinger]', incident, b.action, String((e as Error).message).replace(/Bearer\s+\S+/gi, 'Bearer [oculto]').slice(0, 200))
+    return NextResponse.json({ error: `Falha inesperada. Se tiver havido um pedido de compra, consulte o estado antes de repetir. Referência do incidente: ${incident}.`, reference: incident }, { status: 500 })
   }
 }

@@ -25,10 +25,30 @@ Fonte: SDK oficial `github.com/hostinger/api-python-sdk`, pasta `docs/` (Domains
 | Estado de uma encomenda | Não existe GET de encomendas de facturação | **Não** | A recuperação usa o portefólio. Se continuar inconclusivo, vai para revisão manual no hPanel |
 | Verificação pendente | `verification.type`: `manual_review`, `sms_code`, `contact_verification` | Sim | Mostra a acção a fazer no hPanel |
 
-**Campos do titular enviados** (`whois_details`): `first_name`, `last_name`, `company_name`, `email`, `phone`, `address`, `city`, `state`, `zip`, `country`.
-- O `entity_type` é `individual`, ou `organization` quando há empresa.
-- Os nomes das chaves e os valores de `entity_type` não estão na documentação: são inferidos. Se a Hostinger os recusar, o 422 aparece no diálogo para correcção e nada é comprado.
-- A ViralizaHost exige sempre nome, apelido, e-mail, telefone, morada, cidade e país (ISO de 2 letras).
+**Campos do titular enviados** (`whois_details`): `first_name`, `last_name`, `company_name`, `email`, `phone`, `address`, `city`, `state`, `zip`, `country` (o `country` também segue no topo do pedido, em ISO de 2 letras).
+
+### Perfil WHOIS: o que está e o que não está confirmado
+
+A documentação oficial (especificação 3.9.2 e SDK) diz só isto: *as chaves exigidas em `whois_details` dependem da extensão, do país e do tipo de entidade e podem ser específicas do país (por exemplo `state_lt`/`zip_lt` na Lituânia, em vez de `state`/`zip`); um 422 lista, em `errors.whois_details`, todas as chaves em falta ou inválidas, com a restrição de cada uma e, nos campos de valores fixos, **todas as opções permitidas**, para corrigir tudo numa só repetição.* **Os nomes das chaves para Angola, o formato do indicativo (campo à parte do número local) e as opções de província não estão documentados.**
+
+Foi isto que causou a janela com listas enormes: a resposta 422 traz, por campo, todas as opções (países, províncias, indicativos), e a janela mostrava o JSON bruto. Os dados guardados (`AO`, `Luanda`, `+244…`) eram enviados tal como estão. Não é possível confirmar sem a resposta real qual o formato aceite; por isso a integração passou a **seguir o que a própria API indica**:
+
+1. **Reutilizar antes de criar.** `GET /api/domains/v1/whois?tld=com` lista os perfis da conta. Se existir um do mesmo titular (extensão, país, tipo, e-mail e nome iguais), é reutilizado e **nada é criado**. A API também tem `GET /whois/{id}/usage` e `PUT /whois/change`, mas não são precisos para este fluxo.
+2. **Criar com os dados guardados.** `POST /whois` com as chaves habituais.
+3. **Uma repetição guiada pela API (só do perfil, sem custo).** Se o 422 pedir um indicativo (chave tipo `phone_country_code`), o valor vem do país do titular, o número local fica sem indicativo e, quando há lista de opções, só se usa uma opção que a API aceite. Província e país só se corrigem por **igualdade** com uma opção da API (sem acentos nem maiúsculas); nunca por aproximação.
+4. **Sem inventar.** Código postal em falta, ou número de porta, nunca se preenchem com `0000` ou valores semelhantes: se a Hostinger exigir o campo, o pedido fica **«Pendente de revisão»** com a explicação. A morada pode ficar sem número de porta.
+
+### Mensagens e estados na janela «Registar na Hostinger»
+
+- Cada rejeição aparece **junto do campo**, em português, com um resumo curto no topo; o foco vai para o primeiro campo com erro e só se mostram os erros da tentativa atual. As listas de valores nunca chegam ao painel nem aos registos (só um resumo técnico sanitizado). Campos de valores fixos curtos (≤ 40) viram uma lista de escolha.
+- «Guardar e validar na Hostinger» (e «Validar dados do titular (sem comprar)») cria ou reutiliza o perfil **sem comprar**.
+
+| Situação | Mensagem | Compra enviada? |
+|---|---|---|
+| Dados do titular rejeitados | «Nenhum pedido de compra foi enviado.» + avisos por campo | Não |
+| Falha temporária (timeout, 5xx) ao validar | indica que pode validar novamente | Não |
+| Compra enviada, resposta inconclusiva | «Resultado por confirmar. Consulte o estado na Hostinger antes de repetir.» | Sim: segunda compra **bloqueada** |
+| Falha desconhecida | mensagem curta com a referência do incidente; o detalhe sanitizado fica no registo do servidor | — |
 
 ## Selecção do produto e do preço (catálogo)
 

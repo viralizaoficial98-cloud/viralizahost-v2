@@ -141,6 +141,13 @@ function createVm(it, setup, subscription, state = 'creating', count = true) {
   return vm
 }
 const whois = []
+let whoisMode = 'default'
+// Listas longas como as da captura (formato «"248" - +248 (Seychelles)»)
+const NAMES = ['Angola', 'Portugal', 'Brazil', 'Mozambique', 'Cape Verde', 'Guinea-Bissau', 'Sao Tome and Principe', 'Seychelles', 'Sudan', 'Rwanda', 'Ethiopia', 'Djibouti', 'Kenya', 'Tanzania', 'Uganda', 'Burundi', 'Zambia', 'Madagascar', 'Reunion', 'Zimbabwe', 'Namibia', 'Malawi', 'Lesotho', 'Botswana', 'Swaziland', 'Comoros', 'Saint Helena, Ascension and Tristan Da Cunha', 'Eritrea', 'Aruba', 'Faroe Islands', 'Greenland', 'Gibraltar', 'Ireland', 'Iceland', 'Albania', 'Luxembourg', 'Malta', 'Cyprus', 'Finland', 'Bulgaria', 'Lithuania', 'Latvia', 'Estonia', 'Moldova', 'Andorra', 'Monaco']
+const CODE_LIST = [...Array(240)].map((_, i) => { const c = i === 0 ? '244' : String(210 + i * 3 + (i % 3)); return `"${c}" - +${c} (${NAMES[i % NAMES.length]}${i >= NAMES.length ? ` ${Math.floor(i / NAMES.length)}` : ''})` }).join(', ')
+const PROVINCES = ['Bengo', 'Benguela', 'Bie', 'Cabinda', 'Cuando Cubango', 'Cuanza Norte', 'Cuanza Sul', 'Cunene', 'Huambo', 'Huila', 'Luanda', 'Lunda Norte', 'Lunda Sul', 'Malanje', 'Moxico', 'Namibe', 'Uige', 'Zaire']
+const PROVINCE_LIST = [...PROVINCES, ...[...Array(180)].map((_, i) => `Provincia ${i + 1}`)].map(x => `"${x}" - ${x}`).join(', ')
+const COUNTRY_LIST = [...Array(230)].map((_, i) => `"C${String(i).padStart(2, '0')}" - ${NAMES[i % NAMES.length]}${i >= NAMES.length ? ` ${Math.floor(i / NAMES.length)}` : ''}`).join(', ')
 // Contas existentes (antes de qualquer compra do portal): infraestrutura interna e uma VM por importar
 const seedVm = (id, it, tpl, sub, extra = {}) => vms.set(id, { id, subscription_id: sub, data_center_id: 19, plan: it.name, hostname: extra.hostname, state: 'running', actions_lock: 'unlocked',
   cpus: it.metadata.cpus, memory: it.metadata.memory, disk: it.metadata.disk_space, bandwidth: it.metadata.bandwidth, ipv4: [{ id: id + 1, address: extra.ip, ptr: null }], ipv6: [{ id: id + 2, address: `2a02:4780::${id % 9999}` }],
@@ -226,6 +233,9 @@ http.createServer(async (req, res) => {
   if (p === '/_subs_clear' && req.method === 'POST') { const all = new URL(req.url, 'http://x').searchParams.get('all') === '1', used = new Set([...vms.values()].map(v => v.subscription_id)); for (const [k, v] of subs) if (!k.startsWith('AzProd') && (all || v._orphan || !used.has(k))) subs.delete(k); return send(res, 200, { ok: true }) } // remove as subscrições avulsas e as sem VM (ambiguidade entre suítes)
   if (p === '/_templates' && req.method === 'POST') { tplSet = url.searchParams.get('set') === 'al10' ? 'al10' : 'default'; return send(res, 200, { tplSet }) }
   if (p === '/_docker' && req.method === 'POST') { const v = vms.get(Number(url.searchParams.get('vm'))); if (!v) return send(res, 404, {}); v._docker = url.searchParams.get('on') !== '0'; return send(res, 200, { ok: true }) }
+  if (p === '/_whois' && req.method === 'POST') { whoisMode = new URL(req.url, 'http://x').searchParams.get('mode') || 'default'; return send(res, 200, { whoisMode }) }
+  if (p === '/_whois_clear' && req.method === 'POST') { whois.length = 0; return send(res, 200, { ok: true }) }
+  if (p === '/_whois_seed' && req.method === 'POST') { const b = await body(req); const prof = { id: ++seq, tld: b.tld, country: b.country, entity_type: b.entity_type ?? 'individual', is_default: false, whois_details: b.whois_details ?? {} }; whois.push(prof); return send(res, 200, prof) }
   if (p === '/_stats') return send(res, 200, { ...stats, purchases: Object.fromEntries(purchases), whois: whois.length, vpsPurchases: Object.fromEntries(vpsPurchases) })
   if (p === '/_vps_pay' && req.method === 'POST') {
     const sub = url.searchParams.get('subscription'); const x = vpsPending.get(sub)
@@ -434,13 +444,37 @@ http.createServer(async (req, res) => {
     stats.reads++
     return send(res, 200, [{ id: 7001, name: 'Visa', identifier: '**** 4242', payment_method: 'card', is_default: true, is_expired: false, is_suspended: false }, { id: 7002, name: 'PayPal', identifier: 'conta@exemplo', is_default: false }])
   }
-  if (req.method === 'GET' && p === '/api/domains/v1/whois') { stats.reads++; return send(res, 200, whois) }
+  // ── WHOIS ──  Modos (POST /_whois?mode=…): default | capture (rejeita tudo, com as listas enormes da captura de ecrã) |
+  //   strict (indicativo à parte, telefone local, província da lista, código postal opcional) | strictzip (strict + código postal 2–10 alfanuméricos) | temp (503)
+  if (req.method === 'GET' && p === '/api/domains/v1/whois') { stats.reads++; const t = new URL(req.url, 'http://x').searchParams.get('tld'); return send(res, 200, t ? whois.filter(w => w.tld === t) : whois) }
   if (req.method === 'POST' && p === '/api/domains/v1/whois') {
+    stats.whoisCalls = (stats.whoisCalls ?? 0) + 1
     const b = await body(req); const w = b.whois_details ?? {}
+    if (whoisMode === 'temp') return send(res, 503, { message: 'Service temporarily unavailable.' })
     const errors = {}
-    for (const k of ['first_name', 'last_name', 'email', 'phone', 'address', 'city', 'country']) if (!w[k]) errors[`whois_details.${k}`] = ['required']
-    if (b.country !== 'AO' && !w.zip) errors['whois_details.zip'] = ['The zip field is required.']
-    if (Object.keys(errors).length) return send(res, 422, { message: 'The given data was invalid.', errors })
+    if (whoisMode === 'capture') {
+      // mesmo formato da captura: cada chave com a restrição e TODAS as opções («"248" - +248 (Seychelles)», …)
+      errors['whois_details.country'] = [`The whois_details.country must be one of: ${COUNTRY_LIST}.`]
+      errors['whois_details.state'] = [`The whois_details.state must be one of: ${PROVINCE_LIST}.`]
+      errors['whois_details.phone_country_code'] = [`The whois_details.phone_country_code must be one of: ${CODE_LIST}.`]
+      errors['whois_details.zip'] = ['The whois_details.zip must be between 2 and 10 characters and contain only letters and numbers.']
+      return send(res, 422, { message: 'The given data was invalid. (and 3 more errors)', errors, correlation_id: 'ensaio-captura' })
+    }
+    if (whoisMode === 'strict' || whoisMode === 'strictzip') {
+      for (const k of ['first_name', 'last_name', 'email', 'address', 'city']) if (!w[k]) errors[`whois_details.${k}`] = [`The whois_details.${k} field is required.`]
+      if (!w.phone_country_code) errors['whois_details.phone_country_code'] = [`The whois_details.phone_country_code field is required. Allowed values: ${CODE_LIST}.`]
+      else if (!CODE_LIST.includes(`"${w.phone_country_code}" - `)) errors['whois_details.phone_country_code'] = [`The selected whois_details.phone_country_code is invalid. Allowed values: ${CODE_LIST}.`]
+      if (!/^\d{6,12}$/.test(String(w.phone ?? ''))) errors['whois_details.phone'] = ['The whois_details.phone format is invalid. Use the local number without the country code.']
+      if (!w.state) errors['whois_details.state'] = [`The whois_details.state field is required. Allowed values: ${PROVINCE_LIST}.`]
+      else if (!PROVINCE_LIST.includes(`"${w.state}" - `)) errors['whois_details.state'] = [`The selected whois_details.state is invalid. Allowed values: ${PROVINCE_LIST}.`]
+      if (whoisMode === 'strictzip' ? !/^[A-Za-z0-9]{2,10}$/.test(String(w.zip ?? '')) : (w.zip && !/^[A-Za-z0-9]{2,10}$/.test(String(w.zip)))) errors['whois_details.zip'] = [w.zip ? 'The whois_details.zip must be between 2 and 10 characters and contain only letters and numbers.' : 'The whois_details.zip field is required. It must be between 2 and 10 characters (letters and numbers).']
+      if (!/^[A-Z]{2}$/.test(String(b.country ?? ''))) errors['whois_details.country'] = ['The country must be a 2-letter ISO code.']
+      if (Object.keys(errors).length) return send(res, 422, { message: 'The given data was invalid.', errors: { whois_details: Object.fromEntries(Object.entries(errors).map(([k, v]) => [k.replace('whois_details.', ''), v])) } })
+    } else {
+      for (const k of ['first_name', 'last_name', 'email', 'phone', 'address', 'city', 'country']) if (!w[k]) errors[`whois_details.${k}`] = ['required']
+      if (b.country !== 'AO' && !w.zip) errors['whois_details.zip'] = ['The zip field is required.']
+      if (Object.keys(errors).length) return send(res, 422, { message: 'The given data was invalid.', errors })
+    }
     const prof = { id: ++seq, tld: b.tld, country: b.country, entity_type: b.entity_type, is_default: false, whois_details: w }
     whois.push(prof); stats.whoisCreated++
     return send(res, 200, prof)
