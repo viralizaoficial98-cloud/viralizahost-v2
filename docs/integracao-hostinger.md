@@ -223,3 +223,10 @@ SELECT ro.provider, ro.status, ro.provider_status, ro.attempts FROM registrar_op
 Interpretação:
 - **`enabled = 0` com `last_test_ok = 1`:** é o bug acima. Depois de publicar, marque «Activar integração» e «Guardar».
 - **Linha em `registrar_operations` de outro fornecedor com estado `submitted`/`unknown`:** resolva-a com «Libertar nova tentativa…» ou «Marcar como registado…».
+
+## Perfil WHOIS: chaves que a API pede (VH-ORD-202612-0002)
+
+A Hostinger devolve `errors.whois_details` como lista de mensagens, uma por chave (ex.: `"country_code" must be country`). Cada mensagem é atribuída à chave que cita
+(nunca «geral») e o pedido é refeito até 3 vezes, **só a criação do perfil (sem custo, sem compra)**, com os dados guardados do titular: `country` → `country_code`,
+indicativo e número local em chaves separadas (`phone_cc`, `phone_number`), `zip_general`, `state_ao`, `organization`. Uma chave sem equivalente guardado (ex.: NIF) não é inventada:
+o pedido pára e indica o campo. Um perfil já existente do mesmo titular (extensão, país, tipo, e-mail e nome) é reutilizado em vez de criar outro.

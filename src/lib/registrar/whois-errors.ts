@@ -4,13 +4,16 @@
 import { splitPhone } from './phone'
 
 export interface AllowedOpt { value: string; label: string }
-export interface FieldIssue { key: string; messages: string[]; allowed: AllowedOpt[]; allowedCount: number }
+export interface FieldIssue { key: string; messages: string[]; /** regra de cada mensagem, sem a chave, sem valores e sem listas (ex.: «must be country», «is required») */ rules: string[]; allowed: AllowedOpt[]; allowedCount: number }
 
 const MAX_OPTS = 400
 const strip = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '')
 /** Extrai opções do formato `"248" - +248 (Seychelles), "249" - +249 (Sudan)` (também com aspas escapadas). */
 export function parseAllowed(text: string): AllowedOpt[] {
   const t = String(text).replace(/\\"/g, '"')
+  // «must be one of [AO, PT, BR, …]» (valores simples entre parênteses rectos)
+  const br = t.match(/one of\s*\[([^\]]{12,})\]/i)
+  if (br) { const vals = br[1].split(/\s*,\s*/).map(x => x.replace(/^['"]|['"]$/g, '').trim()).filter(Boolean); if (vals.length >= 3) return vals.slice(0, MAX_OPTS).map(v => ({ value: v, label: v })) }
   if (!/"[^"]{1,24}"\s*-\s*\S/.test(t)) return []
   const out: AllowedOpt[] = []
   for (const piece of t.split(/,\s*(?=\s*"[^"]{1,24}"\s*-)/)) {
@@ -20,12 +23,35 @@ export function parseAllowed(text: string): AllowedOpt[] {
   }
   return out.length >= 3 ? out : []
 }
-const firstSentence = (s: string) => String(s).replace(/\\"/g, '"').split(/\s*(?:Allowed values|allowed values|Valid values|must be one of|one of the following)[:\s]/i)[0].replace(/\s*(?:allowed[^:]*|one of[^:]*)?:?\s*"[^"]{1,24}"\s*-\s[\s\S]*$/i, '').replace(/\s+/g, ' ').trim().slice(0, 140)
+/** Dados pessoais que a API pode repetir nas mensagens (valores entre aspas a seguir a «with value», e-mails, números longos) nunca saem daqui. */
+const maskPII = (t: string) => t.replace(/with value\s+"[^"]*"/gi, 'with value "[valor]"').replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '[e-mail]').replace(/\d{5,}/g, '[nº]')
+/** Mensagem sem a lista de opções (a lista só serve para sugerir o valor), já sem dados pessoais. */
+const firstSentence = (s: string) => maskPII(String(s).replace(/\\"/g, '"')
+  .replace(/\s*:?\s*"[^"]{1,24}"\s*-\s[\s\S]*$/i, ' […opções omitidas]')   // «"244" - +244 (Angola), …»
+  .replace(/(one of)\s*\[[\s\S]*$/i, '$1 […opções omitidas]')                                           // «must be one of [AO, PT, …]»
+  .replace(/\s+/g, ' ').trim()).slice(0, 160)
 
-/** Normaliza as formas possíveis de `errors`: {whois_details:{k:[..]}}, {'whois_details.k':[..]}, {whois_details:[..]}, {country:[..]}. */
+/** Chave citada no início de uma mensagem do estilo Joi: «"country_code" must be country» → country_code (sem prefixo whois_details.). */
+export function keyOfMessage(msg: string): string | null {
+  const t = String(msg).replace(/\\"/g, '"')
+  const m = t.match(/^\s*(?:child\s+)?"([A-Za-z0-9_.\[\]]{1,60})"/) ?? t.match(/(?:whois_details|tld_details)\.([A-Za-z0-9_]{1,60})/)
+  return m ? m[1].replace(/^(whois_details|tld_details)\./, '') : null
+}
+/** Regra da mensagem sem a chave, sem valores e sem listas: «must be country», «is required», «is not allowed». */
+export function ruleOfMessage(msg: string, key: string | null): string {
+  let t = firstSentence(msg)
+  if (key) t = t.replace(new RegExp(`^\\s*(?:child\\s+)?"?${key.replace(/[.\[\]]/g, '\\$&')}"?\\s*`, 'i'), '')
+  return t.replace(/\s*\[…opções omitidas\]/, ' […]').replace(/\s*…opções omitidas/, ' […]').trim().slice(0, 90)
+}
+
+/** Normaliza as formas possíveis de `errors`: {whois_details:{k:[..]}}, {'whois_details.k':[..]}, {country:[..]} e, como na Hostinger real,
+ *  {whois_details:[«"country_code" must be country», «"phone_country_code" must be one of […]», …]}: UMA mensagem por chave citada. */
 export function parseIssues(errors: unknown): FieldIssue[] {
-  const map = new Map<string, string[]>()
-  const add = (key: string, v: unknown) => { const arr = (Array.isArray(v) ? v : [v]).map(x => typeof x === 'string' ? x : JSON.stringify(x)); map.set(key, [...(map.get(key) ?? []), ...arr]) }
+  const raw = new Map<string, string[]>()
+  const add = (key: string, v: unknown) => {
+    const arr = (Array.isArray(v) ? v : [v]).map(x => typeof x === 'string' ? x : JSON.stringify(x))
+    raw.set(key, [...(raw.get(key) ?? []), ...arr])
+  }
   const walk = (o: unknown, prefix: string) => {
     if (!o || typeof o !== 'object') return
     for (const [k, v] of Object.entries(o as Record<string, unknown>)) {
@@ -34,11 +60,17 @@ export function parseIssues(errors: unknown): FieldIssue[] {
     }
   }
   walk(errors, '')
-  return [...map.entries()].map(([k, msgs]) => {
-    const key = k.replace(/^(whois_details|tld_details)\./, '').replace(/^whois_details$/, '_general')
+  const byKey = new Map<string, { msgs: string[] }>()
+  const push = (key: string, msg: string) => { const e = byKey.get(key) ?? { msgs: [] }; e.msgs.push(msg); byKey.set(key, e) }
+  for (const [k, msgs] of raw) {
+    const stripped = k.replace(/^(whois_details|tld_details)\./, '')
+    if (stripped === 'whois_details' || stripped === 'tld_details' || /^(whois_details|tld_details)\.\d+$/.test(k) || /^\d+$/.test(stripped)) {
+      for (const m of msgs) push(keyOfMessage(m) ?? '_general', m)        // cada mensagem identifica a sua chave
+    } else for (const m of msgs) push(stripped, m)
+  }
+  return [...byKey.entries()].map(([key, { msgs }]) => {
     const allowed = msgs.flatMap(parseAllowed).slice(0, MAX_OPTS)
-    const messages = msgs.map(firstSentence).filter(Boolean)
-    return { key, messages: [...new Set(messages)], allowed, allowedCount: allowed.length }
+    return { key, messages: [...new Set(msgs.map(firstSentence).filter(Boolean))], rules: [...new Set(msgs.map(m => ruleOfMessage(m, key === '_general' ? null : key)).filter(Boolean))], allowed, allowedCount: allowed.length }
   })
 }
 
@@ -88,30 +120,50 @@ export function attributeGeneral(issue: FieldIssue): string | null {
 
 export interface OwnerLike { first_name: string; last_name: string; company_name: string; email: string; phone: string; address: string; city: string; state: string; zip: string; country: string; tax_id: string }
 
-/** Valores que a própria API indica: com base nos dados guardados, escolhe o valor aceite (indicativo, província, país). Sem inventar nada. */
-export function deriveFixes(issues: FieldIssue[], details: Record<string, string>, owner: OwnerLike): { patch: Record<string, string>; notes: string[] } {
-  const patch: Record<string, string> = {}, notes: string[] = []
+const OWNER_VALUE = (owner: OwnerLike, f: string): string => {
+  switch (f) {
+    case 'country': return owner.country.toUpperCase()
+    case 'state': return owner.state; case 'city': return owner.city; case 'address': return owner.address; case 'zip': return owner.zip
+    case 'email': return owner.email; case 'first_name': return owner.first_name; case 'last_name': return owner.last_name
+    case 'company_name': return owner.company_name; case 'tax_id': return owner.tax_id
+    default: return ''
+  }
+}
+export interface Fixes { patch: Record<string, string>; remove: string[]; notes: string[] }
+/** O que a própria API pede, aplicado com os dados GUARDADOS do titular (nunca inventados):
+ *  - «"x" is required» / «"x" must be country» para uma chave com nome diferente do nosso (ex.: country_code) → valor do campo equivalente;
+ *  - «"x" is not allowed» para uma chave que enviámos → deixa de ser enviada;
+ *  - indicativo do telefone à parte + número local; província/país/cidade só por igualdade com as opções devolvidas. */
+export function deriveFixes(issues: FieldIssue[], details: Record<string, string>, owner: OwnerLike): Fixes {
+  const patch: Record<string, string> = {}, remove: string[] = [], notes: string[] = []
   const parts = splitPhone(owner.phone, owner.country)
   for (const i of issues) {
     if (i.key === '_general') continue
-    const f = fieldOf(i.key)
+    const f = fieldOf(i.key), rules = i.rules.join(' ').toLowerCase()
+    if (/is not allowed(?! to be empty)|is not a valid key|unknown (key|field)/.test(rules) && i.key in details) { remove.push(i.key); notes.push(`sem ${i.key}`); continue }
     if (isCodeKey(i.key)) {
       if (!parts.code) continue
       const opt = i.allowed.find(o => o.value === parts.code || o.value === `+${parts.code}`) ?? i.allowed.find(o => new RegExp(`\\+${parts.code}(\\D|$)`).test(o.label))
       if (i.allowed.length && !opt) continue
       patch[i.key] = opt ? opt.value : parts.code
       if (parts.local) patch.phone = parts.local
-      notes.push('indicativo')
-    } else if (i.allowed.length && ['state', 'country', 'city'].includes(f)) {
-      const stored = f === 'country' ? owner.country : (owner as unknown as Record<string, string>)[f]
-      const n = strip(stored)
+      notes.push('indicativo'); continue
+    }
+    if (i.allowed.length && ['state', 'country', 'city'].includes(f)) {
+      const n = strip(OWNER_VALUE(owner, f))
       if (!n) continue
       const hits = i.allowed.filter(o => strip(o.value) === n || strip(o.label) === n)   // só igualdade (sem acentos/maiúsculas): nunca «adivinha» uma província parecida
       const uniq = [...new Map(hits.map(h => [h.value, h])).values()]
       if (uniq.length === 1 && details[i.key] !== uniq[0].value) { patch[i.key] = uniq[0].value; notes.push(f) }
+      continue
     }
+    // chave que a API cita e que não enviámos (ou enviámos com outro formato): preenche-a com o campo equivalente guardado
+    if (f !== '_other' && f !== 'phone') {
+      const v = OWNER_VALUE(owner, f)
+      if (v && details[i.key] !== v && (!(i.key in details) || /must be country|must be a valid|is required|not allowed to be empty|is empty/.test(rules))) { patch[i.key] = v; notes.push(i.key) }
+    } else if (f === 'phone' && !(i.key in details) && parts.local && /required|must be/.test(rules)) { patch[i.key] = parts.local; notes.push(i.key) }
   }
-  return { patch, notes }
+  return { patch, remove, notes }
 }
 
 export interface FieldMessage { field: string; key: string; message: string; options?: AllowedOpt[] }
@@ -164,13 +216,17 @@ export function splitIssues(issues: FieldIssue[], ctx: DiagCtx): SplitResult {
   return { fields, general }
 }
 
-/** Linha de diagnóstico SEGURA: código HTTP, etapa, tentativa, forma da resposta (nomes de chaves) e resumo curto sem valores pessoais nem listas. */
-export function diagnosticLine(d: { ref: string; http: number; stage: string; attempt: number; adapted: boolean; errors: unknown; issues: FieldIssue[] }): string {
-  const mask = (t: string) => t.replace(/\s*(?:allowed[^:]*|one of)?:?\s*"[^"]{1,24}"\s*-\s[\s\S]*$/i, ' […opções omitidas]').replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '[e-mail]').replace(/\d{5,}/g, '[nº]')
+/** O que foi enviado, SEM valores: nome da chave, tipo e forma (ex.: «country_code=txt2·letras», «phone=txt12·dígitos+»). */
+export function describeSent(details: Record<string, string>): string {
+  const shape = (v: string) => `${/^\+/.test(v) ? '+' : ''}${/^[A-Za-z]+$/.test(v) ? 'letras' : /^\d+$/.test(v.replace(/^\+/, '')) ? 'dígitos' : /^[A-Za-z0-9]+$/.test(v) ? 'alfanum' : 'texto'}`
+  return Object.entries(details).map(([k, v]) => `${k}=${String(v).length}·${shape(String(v))}`).join(',').slice(0, 400)
+}
+
+/** Linha de diagnóstico SEGURA: código HTTP, etapa, tentativa, regra de cada chave rejeitada, forma da resposta e do que foi enviado (nunca valores). */
+export function diagnosticLine(d: { ref: string; http: number; stage: string; attempt: number; adapted: boolean; errors: unknown; issues: FieldIssue[]; sent?: Record<string, string> }): string {
   const kname = (k: string) => (k === '_general' ? '(geral)' : k)
-  const keys = d.issues.map(i => `${kname(i.key)}${i.allowedCount ? `(${i.allowedCount} opções)` : ''}`).join(',') || '—'
-  const msgs = d.issues.slice(0, 4).map(i => `${kname(i.key)}: ${mask(i.messages[0] ?? '').slice(0, 80)}`).join(' / ')
-  return `ref=${d.ref} http=${d.http} etapa=${d.stage} tentativa=${d.attempt}${d.adapted ? ' (campos ajustados)' : ''} chaves=${keys} forma=${shapeOf(d.errors)} msgs=${msgs}`.slice(0, 700)
+  const keys = d.issues.map(i => `${kname(i.key)}[${i.rules.slice(0, 2).map(r => r.slice(0, 50)).join('; ') || '—'}${i.allowedCount ? ` ${i.allowedCount} opções` : ''}]`).join(' ') || '—'
+  return `ref=${d.ref} http=${d.http} etapa=${d.stage} tentativa=${d.attempt}${d.adapted ? ' (campos ajustados)' : ''} mensagens=${d.issues.length} chaves=${keys} forma=${shapeOf(d.errors)}${d.sent ? ` enviado=${describeSent(d.sent)}` : ''}`.slice(0, 1200)
 }
 
 /** Texto técnico curto e sem listas, para registos (nunca o corpo da API). */

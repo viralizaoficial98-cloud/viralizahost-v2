@@ -4,7 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { loadTs } from './load-ts.mjs'
 
-const { parseIssues, parseAllowed, deriveFixes, friendly, fieldOf, sanitizedSummary, splitIssues, attributeGeneral, diagnosticLine, shapeOf } = await loadTs('src/lib/registrar/whois-errors.ts')
+const { parseIssues, parseAllowed, deriveFixes, friendly, fieldOf, sanitizedSummary, splitIssues, attributeGeneral, diagnosticLine, shapeOf, keyOfMessage, ruleOfMessage, describeSent } = await loadTs('src/lib/registrar/whois-errors.ts')
 const { splitPhone } = await loadTs('src/lib/registrar/phone.ts')
 
 const codes = ['244:Angola', '248:Seychelles', '249:Sudan', '351:Portugal', '1264:Anguilla'].map(x => { const [c, n] = x.split(':'); return `"${c}" - +${c} (${n})` })
@@ -90,7 +90,55 @@ test('diagnóstico seguro: HTTP, etapa e forma; sem e-mails, números longos nem
   const issues = parseIssues(errors)
   const d = diagnosticLine({ ref: 'VH-ORD-1/abc123', http: 422, stage: 'criar_perfil_whois', attempt: 2, adapted: true, errors, issues })
   assert.match(d, /ref=VH-ORD-1\/abc123 http=422 etapa=criar_perfil_whois tentativa=2 \(campos ajustados\)/)
-  assert.match(d, /forma=whois_details:array\(1\)/); assert.match(d, /chaves=\(geral\)\(3 opções\)/)
+  assert.match(d, /forma=whois_details:array\(1\)/); assert.match(d, /chaves=\(geral\)\[/); assert.match(d, /3 opções/)
   assert.ok(!/ana@exemplo|923000001|Individual|Legal/.test(d), d)
   assert.equal(shapeOf(null), 'sem errors'); assert.match(shapeOf({ a: { b: ['x'] } }), /a\.b:array\(1\)/)
+})
+
+// ── Resposta REAL da Hostinger (ref. VH-ORD-202612-0002/a025f2): errors.whois_details = lista de mensagens estilo Joi, uma por chave ──
+const real = { whois_details: [
+  '"country_code" must be country',
+  '"country" is not allowed',
+  '"phone_country_code" must be one of: "244" - +244 (Angola), "351" - +351 (Portugal), "55" - +55 (Brazil), "248" - +248 (Seychelles)',
+  '"phone" with value "+244973581978" fails to match the required pattern: /^[0-9]{6,12}$/',
+  '"organization" is required',
+] }
+const ownerReal = { first_name: 'Viraliza', last_name: 'Host', company_name: 'VIRALIZA', email: 'comercial@viralizahost.com', phone: '+244973581978', address: 'Luanda casa 54', city: 'Luanda', state: 'Luanda', zip: '000', country: 'AO', tax_id: '' }
+const sentReal = { first_name: 'Viraliza', last_name: 'Host', company_name: 'VIRALIZA', email: 'comercial@viralizahost.com', phone: '+244973581978', address: 'Luanda casa 54', city: 'Luanda', state: 'Luanda', zip: '000', country: 'AO' }
+
+test('Hostinger real: cada mensagem de whois_details identifica a sua chave (nada fica «geral»)', () => {
+  assert.equal(keyOfMessage('"country_code" must be country'), 'country_code')
+  assert.equal(ruleOfMessage('"country_code" must be country', 'country_code'), 'must be country')
+  const issues = parseIssues(real)
+  assert.deepEqual(issues.map(i => i.key), ['country_code', 'country', 'phone_country_code', 'phone', 'organization'])
+  assert.ok(!issues.some(i => i.key === '_general'))
+  assert.deepEqual(issues.map(i => i.rules[0].split(' ').slice(0, 3).join(' ')), ['must be country', 'is not allowed', 'must be one', 'with value "[valor]"', 'is required'])
+  assert.equal(issues[2].allowedCount, 4)
+  const all = JSON.stringify(issues.map(i => [i.messages, i.rules])); assert.ok(!all.includes('973581978') && !/Seychelles|\+248/.test(all), 'sem dados pessoais nem listas')
+})
+test('Hostinger real: country_code (e as outras chaves citadas) são preenchidos com os dados GUARDADOS do titular', () => {
+  const { patch, remove } = deriveFixes(parseIssues(real), sentReal, ownerReal)
+  assert.deepEqual(patch, { country_code: 'AO', phone_country_code: '244', phone: '973581978', organization: 'VIRALIZA' })
+  assert.deepEqual(remove, ['country'])
+  assert.equal(patch.zip, undefined, 'o código postal guardado não é alterado nem inventado')
+  const next = { ...sentReal, ...patch }; for (const k of remove) delete next[k]
+  assert.equal(next.country_code, 'AO'); assert.equal('country' in next, false)
+  assert.equal(describeSent(next).includes('973581978'), false, 'o diagnóstico descreve a forma, nunca o valor')
+  assert.match(describeSent(next), /country_code=2·letras/); assert.match(describeSent(next), /phone=9·dígitos/)
+  assert.equal(friendly(parseIssues({ whois_details: ['"country_code" must be country'] })[0], { owner: ownerReal, sent: next, adapted: true }).message, 'País — Indique o código ISO de 2 letras (ex.: AO).')
+})
+test('cinco mensagens com a mesma chave não se perdem; chave sem equivalente guardado vira erro junto do campo', () => {
+  const sp = splitIssues(parseIssues({ whois_details: ['"vat_number" is required', '"zip" is required', '"zip" length must be at least 2 characters long'] }), { owner: { ...ownerReal, tax_id: '' }, sent: {}, adapted: true })
+  assert.deepEqual(sp.fields.map(f => f.field).sort(), ['tax_id', 'zip']); assert.equal(sp.general, null)
+  assert.deepEqual(deriveFixes(parseIssues({ whois_details: ['"vat_number" is required'] }), {}, { ...ownerReal, tax_id: '' }).patch, {}, 'sem NIF guardado não se inventa')
+  assert.deepEqual(deriveFixes(parseIssues({ whois_details: ['"vat_number" is required'] }), {}, { ...ownerReal, tax_id: '5417123456' }).patch, { vat_number: '5417123456' })
+})
+test('Hostinger real (validação de VH-ORD-202612-0002): country_code, phone_cc, phone_number, zip_general e state_ao são preenchidos com os dados GUARDADOS', () => {
+  const issues = parseIssues({ whois_details: ['"country_code" is required', '"phone_cc" is required', '"phone_number" is required', '"zip_general" is required', '"state_ao" is required'] })
+  assert.deepEqual(issues.map(i => i.key).sort(), ['country_code', 'phone_cc', 'phone_number', 'state_ao', 'zip_general'])
+  const { patch, remove } = deriveFixes(issues, { country: 'AO', phone: '+244973581978', zip: '000' }, ownerReal)
+  assert.equal(patch.country_code, 'AO'); assert.equal(patch.phone_cc, '244'); assert.equal(patch.phone_number, '973581978')
+  assert.equal(patch.state_ao, ownerReal.state); assert.equal(patch.zip_general, ownerReal.zip)
+  assert.equal(JSON.stringify(sanitizedSummary(issues)).includes('973581978'), false)
+  assert.ok(Array.isArray(remove))
 })
