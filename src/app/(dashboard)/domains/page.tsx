@@ -1,7 +1,10 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
 import { Metadata } from 'next'
 import { Globe, Plus, RefreshCw, Lock, Shield, Server } from 'lucide-react'
 import { createAuthClient, createAdminWriteClient } from '@/lib/supabase/server'
 import { redirect } from 'next/navigation'
+import DomainProgressCard from '@/components/dashboard/DomainProgressCard'
+import { clientDomainProgress } from '@/lib/commerce/domain-progress'
 
 export const metadata: Metadata = { title: 'Domínios' }
 
@@ -75,7 +78,9 @@ export default async function DomainsPage() {
   const { data: { user } } = await authDb.auth.getUser()
   if (!user) redirect('/login')
 
-  const allDomains = await fetchDomains(user.id)
+  const progress = await clientDomainProgress(user.id).catch(() => [])
+  const inProgress = new Set(progress.map(p => p.domain.toLowerCase()))
+  const allDomains = (await fetchDomains(user.id)).filter((d: any) => !inProgress.has(String(d.full_domain ?? d.name ?? '').toLowerCase()))
 
   const activeCount   = allDomains.filter((d: any) => d.status === 'active').length
   const expiredCount  = allDomains.filter((d: any) => d.status === 'expired').length
@@ -110,6 +115,13 @@ export default async function DomainsPage() {
           </div>
         ))}
       </div>
+
+      {progress.length > 0 && (
+        <div style={card} data-testid="my-domains-progress">
+          <div className="px-6 py-4 font-bold text-sm" style={{ borderBottom: '1px solid #F1F5F9', color: '#0B0B0D' }}>Os meus domínios</div>
+          {progress.map(p => <DomainProgressCard key={p.serviceId} item={p} />)}
+        </div>
+      )}
 
       {/* Table card */}
       <div style={card}>
@@ -181,7 +193,7 @@ export default async function DomainsPage() {
               )
             })}
           </div>
-        ) : (
+        ) : progress.length > 0 ? null : (
           <div className="py-16 text-center">
             <div className="w-16 h-16 rounded-2xl mx-auto mb-4 flex items-center justify-center"
               style={{ background: 'rgba(245,183,0,0.08)', border: '1px solid rgba(245,183,0,0.15)' }}>

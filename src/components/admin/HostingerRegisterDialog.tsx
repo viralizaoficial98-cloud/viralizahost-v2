@@ -19,6 +19,13 @@ interface Preview {
   next: 'purchase' | 'setup' | 'reconcile' | 'link' | 'blocked' | 'done'
   blockers: string[]; notes: string[]; confirmToken: string | null
 }
+interface Delivery {
+  stage: string; stageLabel: string; statusLine: string; registered: boolean
+  checks: { key: string; label: string; ok: boolean; blocking: boolean; detail: string }[]; blockers: string[]
+  nextAction: { kind: 'approve' | 'resume_dns' | 'none'; label: string; hint: string }
+  dns: { modeLabel: string | null; stage: string | null; status: string | null; detail: string | null; checkedAt: string | null }
+  lastResponse: string | null; history: { kind: string; outcome: string | null; message: string | null; at: string }[]
+}
 interface FieldMsg { field: string; key: string; message: string; options?: { value: string; label: string }[] }
 interface Result { ok: boolean; message: string; general?: boolean; generalMessage?: string; stage?: string; purchaseSent?: boolean; canRetry?: boolean; reference?: string | null; fields?: FieldMsg[] }
 const OWNER_FIELDS = ['first_name', 'last_name', 'company_name', 'email', 'phone', 'address', 'city', 'state', 'zip', 'country', 'tax_id']
@@ -28,6 +35,8 @@ const PROVIDER_STATUS: Record<string, string> = { whois_review: 'Pendente de rev
 
 export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: string; onClose: (changed: boolean) => void }) {
   const [p, setP] = useState<Preview | null>(null)
+  const [delivery, setDelivery] = useState<Delivery | null>(null)
+  const [approve, setApprove] = useState(false)
   const [labels, setLabels] = useState<Record<string, string>>({})
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
@@ -45,7 +54,7 @@ export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: str
       const r = await fetch(`/api/admin/registrar/hostinger?serviceId=${encodeURIComponent(serviceId)}`, { cache: 'no-store' })
       const j = await r.json()
       if (!r.ok) { setErr(j.error ?? `HTTP ${r.status}`); return }
-      setP(j.preview); setLabels(j.labels ?? {}); setAccept(false)
+      setP(j.preview); setDelivery(j.delivery ?? null); setLabels(j.labels ?? {}); setAccept(false); setApprove(false)
     } catch { setErr('Falha de rede.') }
   }, [serviceId])
   // eslint-disable-next-line react-hooks/set-state-in-effect -- carregamento inicial
@@ -58,12 +67,12 @@ export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: str
       const j = await r.json().catch(() => ({}))
       if (!r.ok) { const res: Result = { ok: false, message: j.error ?? `Falha (HTTP ${r.status}). Referência: ${p?.orderNumber ?? serviceId.slice(0, 8)}.`, reference: j.reference ?? null }; setResult(res); return res }
       const res: Result = { ok: j.ok, message: j.message, general: j.general, generalMessage: j.generalMessage, stage: j.stage, purchaseSent: j.purchaseSent, canRetry: j.canRetry, reference: j.reference, fields: j.fields }
-      setResult(res); setFields(Array.isArray(j.fields) ? j.fields : []); if (j.preview) setP(j.preview); setChanged(true)
+      setResult(res); setFields(Array.isArray(j.fields) ? j.fields : []); if (j.preview) setP(j.preview); if (j.delivery) setDelivery(j.delivery); setChanged(true)
       if (j.fields?.length) focusTick.current++
       else if (j.general) setTimeout(() => (document.querySelector('[data-testid="hostinger-field-summary"]') as HTMLElement | null)?.focus(), 30)
       return res
     } catch { const res: Result = { ok: false, message: 'Falha de rede. Se tiver havido um pedido de compra, consulte o estado antes de repetir.' }; setResult(res); return res }
-    finally { setBusy(null); setAccept(false) }
+    finally { setBusy(null); setAccept(false); setApprove(false) }
   }
   // Foco no primeiro campo com erro (na ordem do formulário), depois de cada validação com rejeições
   useEffect(() => {
@@ -161,6 +170,34 @@ export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: str
                     <button disabled={!!busy} className={`${btn} bg-[#0B0B0D] text-white`} onClick={saveAndValidate} data-testid="owner-validate">{(busy === 'validate' || busy === 'owner') && <Loader2 size={14} className="animate-spin" />} Guardar e validar na Hostinger</button>
                     <button disabled={!!busy || !owner} className={`${btn} border border-[#E2E8F0] text-[#555]`} onClick={async () => { await act('owner', { owner }); setOwner(null); await load() }} data-testid="owner-save">Só guardar</button>
                   </div>
+                </div>
+              )}
+
+              {delivery && (
+                <div className="p-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] space-y-2" data-testid="delivery-panel" data-stage={delivery.stage}>
+                  <p className="font-bold text-[#0B0B0D]" data-testid="delivery-status">{delivery.statusLine}</p>
+                  <p className="text-xs text-[#555]" data-testid="delivery-stage">Fase: {delivery.stageLabel}{delivery.dns.modeLabel ? ` · DNS: ${delivery.dns.modeLabel}` : ''}</p>
+                  {delivery.lastResponse && <p className="text-xs text-[#334155]" data-testid="delivery-last-response">Última resposta útil: {delivery.lastResponse}</p>}
+                  {delivery.dns.detail && <p className="text-xs text-[#334155]" data-testid="delivery-dns-detail">DNS: {delivery.dns.detail}</p>}
+                  {!delivery.registered && delivery.checks.length > 0 && (
+                    <ul className="text-xs space-y-0.5" data-testid="delivery-checks">
+                      {delivery.checks.map(c => <li key={c.key} data-ok={c.ok ? '1' : '0'} className={c.ok ? 'text-green-700' : c.blocking ? 'text-red-700' : 'text-amber-800'}>{c.ok ? '✓' : c.blocking ? '✗' : '•'} {c.label}: {c.detail}</li>)}
+                    </ul>
+                  )}
+                  {delivery.blockers.length > 0 && <div className="text-xs text-red-800" role="alert" data-testid="delivery-blockers">{delivery.blockers.map((b, i) => <p key={i}>Bloqueio: {b}</p>)}</div>}
+                  {delivery.nextAction.kind !== 'none' && <p className="text-xs text-[#555]" data-testid="delivery-next">Próxima ação: {delivery.nextAction.hint}</p>}
+                  {delivery.nextAction.kind === 'approve' && p.confirmToken && delivery.blockers.length === 0 && (
+                    <div className="space-y-2">
+                      <label className="flex items-start gap-2"><input type="checkbox" checked={approve} onChange={e => setApprove(e.target.checked)} className="mt-1" data-testid="delivery-accept" /> Confirmo a validação acima e autorizo a entrega de {p.domain}{p.next === 'purchase' ? ' (inclui uma compra na Hostinger)' : ' (sem nova compra)'}.</label>
+                      <button disabled={!approve || !!busy} onClick={() => act('deliver', { confirmToken: p.confirmToken })} className={`${btn} bg-[#0B0B0D] text-white`} data-testid="delivery-approve">{busy === 'deliver' && <Loader2 size={14} className="animate-spin" />} {delivery.nextAction.label}</button>
+                    </div>
+                  )}
+                  {delivery.nextAction.kind === 'resume_dns' && <button disabled={!!busy} onClick={() => act('resume_dns')} className={`${btn} bg-[#F5B700] text-black`} data-testid="delivery-resume-dns">{busy === 'resume_dns' && <Loader2 size={14} className="animate-spin" />} {delivery.nextAction.label}</button>}
+                  {delivery.history.length > 0 && (
+                    <details className="text-xs" data-testid="delivery-history"><summary className="cursor-pointer font-semibold">Histórico ({delivery.history.length})</summary>
+                      <ul className="mt-1 space-y-0.5">{delivery.history.map((h, i) => <li key={i}>{new Date(h.at).toLocaleString('pt-PT')} · {h.kind}{h.outcome ? ` (${h.outcome})` : ''}{h.message ? ` — ${h.message}` : ''}</li>)}</ul>
+                    </details>
+                  )}
                 </div>
               )}
 

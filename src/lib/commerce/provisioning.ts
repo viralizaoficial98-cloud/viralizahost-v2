@@ -154,7 +154,7 @@ export async function provisionService(serviceId: string): Promise<ProvisionOutc
       if (acct.domain === s.domain) {
         // Conta criada numa tentativa anterior deste serviço — associa sem recriar
         await linkAccount(db, s, cfg.serverId, candidate, acct.domain, s.whm_package)
-        return await done('active', 'Conta WHM existente associada.', { external_ref: candidate, next_due_date: due, activation_source: 'whm' })
+        { const r = await done('active', 'Conta WHM existente associada.', { external_ref: candidate, next_due_date: due, activation_source: 'whm' }); await hostingReady(s); return r }
       }
     }
     if (!username) return await done('manual_required', 'Não foi possível escolher um utilizador cPanel livre: atribuir manualmente.')
@@ -164,7 +164,7 @@ export async function provisionService(serviceId: string): Promise<ProvisionOutc
       password: '',
     })
     await linkAccount(db, s, cfg.serverId, username, s.domain, s.whm_package)
-    return await done('active', 'Conta cPanel criada.', { external_ref: username, next_due_date: due, activation_source: 'whm' })
+    { const r = await done('active', 'Conta cPanel criada.', { external_ref: username, next_due_date: due, activation_source: 'whm' }); await hostingReady(s); return r }
   } catch (e) {
     return done('failed', `Falha na activação: ${safeError(e)}`)
   }
@@ -255,4 +255,10 @@ export async function markServiceActive(serviceId: string, note: string | null, 
   await setStatus(serviceId, 'active', null, { external_ref: ref || null, next_due_date: due, notes: note, activation_source: 'manual', activated_by: adminId })
   if (s.service_type === 'domain' && s.domain) await activateDomainRecord(db, s)
   await refreshOrderActivation(s.order_id)
+}
+
+/** Alojamento activo: os domínios da mesma encomenda que esperavam pela zona do WHM retomam a verificação do DNS (melhor esforço). */
+async function hostingReady(s: any) {
+  if (!s.domain || !s.order_id) return
+  try { const { afterHostingProvisioned } = await import('@/lib/registrar/domain-delivery'); await afterHostingProvisioned(s.order_id, s.domain) } catch { /* não bloqueia */ }
 }

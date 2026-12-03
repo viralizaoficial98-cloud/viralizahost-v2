@@ -1,6 +1,5 @@
 import 'server-only'
 import { createHash, createHmac, randomUUID } from 'node:crypto'
-import { Resolver } from 'node:dns/promises'
 import { getPool } from '@/lib/db/pool'
 import { getDefaultNameservers } from '@/lib/commerce/nameserver-settings'
 import { RegistrarTimeout } from './types'
@@ -27,7 +26,7 @@ import { HostingerError, hostingerAdapter, type DomainDetails, type HostingerCli
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const LOCK_SECONDS = 120
 const sha = (s: string) => createHash('sha256').update(s).digest('hex')
-const clean = (s: unknown) => String(s ?? '').replace(/Bearer\s+\S+/gi, 'Bearer [oculto]').replace(/https?:\/\/\S+/g, '[url]').slice(0, 480)
+export const clean = (s: unknown) => String(s ?? '').replace(/Bearer\s+\S+/gi, 'Bearer [oculto]').replace(/https?:\/\/\S+/g, '[url]').slice(0, 480)
 
 export class FlowError extends Error { constructor(message: string, public status = 400, public extra: Record<string, unknown> = {}) { super(message) } }
 
@@ -39,7 +38,7 @@ export const OWNER_LABEL: Record<keyof Owner, string> = { first_name: 'Nome', la
  *  extensão/país: devolve-os num 422 (errors.whois_details), que mostramos para correcção. */
 const OWNER_REQUIRED: (keyof Owner)[] = ['first_name', 'last_name', 'email', 'phone', 'address', 'city', 'country']
 
-async function loadOwner(profileId: string): Promise<Owner> {
+export async function loadOwner(profileId: string): Promise<Owner> {
   const [[r]] = await getPool().query(
     `SELECT p.email, p.full_name, p.phone, p.country, c.address, c.city, c.state, c.postal_code, c.company_name, c.tax_id
      FROM profiles p LEFT JOIN clients c ON c.profile_id = p.id WHERE p.id = ?`, [profileId]) as any
@@ -52,7 +51,7 @@ async function loadOwner(profileId: string): Promise<Owner> {
     state: String(r?.state ?? '').trim(), zip: String(r?.postal_code ?? '').trim(), country: String(r?.country ?? '').trim().toUpperCase(), tax_id: String(r?.tax_id ?? '').trim(),
   }
 }
-function ownerMissing(o: Owner): (keyof Owner)[] {
+export function ownerMissing(o: Owner): (keyof Owner)[] {
   const bad: (keyof Owner)[] = []
   for (const f of OWNER_REQUIRED) if (!o[f]) bad.push(f)
   if (o.phone && !/^\+?\d{9,15}$/.test(o.phone)) bad.push('phone')
@@ -77,7 +76,7 @@ export async function saveOwner(serviceId: string, input: Partial<Record<keyof O
 
 /* ───────────── Serviço e operação ───────────── */
 
-async function loadService(serviceId: string) {
+export async function loadService(serviceId: string) {
   const [[s]] = await getPool().query(
     `SELECT s.id, s.order_id, s.profile_id, s.service_type, s.domain, s.provisioning_status, s.renews_service_id,
        oi.years, oi.domain_operation, oi.domain_name AS item_domain, oi.nameservers AS item_ns, o.order_number, o.payment_status, o.ns1, o.ns2, o.ns3, o.ns4
@@ -88,7 +87,7 @@ async function loadService(serviceId: string) {
   return s
 }
 
-async function nameserversFor(s: any): Promise<{ ns: string[]; useDefault: boolean }> {
+export async function nameserversFor(s: any): Promise<{ ns: string[]; useDefault: boolean }> {
   try {
     const it = s.item_ns ? (typeof s.item_ns === 'string' ? JSON.parse(s.item_ns) : s.item_ns) : null
     if (Array.isArray(it?.ns) && it.ns.length >= 2) return { ns: it.ns, useDefault: it.useDefault !== false }
@@ -97,12 +96,12 @@ async function nameserversFor(s: any): Promise<{ ns: string[]; useDefault: boole
   return ns.length >= 2 ? { ns, useDefault: false } : { ns: await getDefaultNameservers(), useDefault: true }
 }
 
-async function getOperation(serviceId: string) {
+export async function getOperation(serviceId: string) {
   const [[op]] = await getPool().query("SELECT * FROM registrar_operations WHERE service_id = ? AND operation = 'register'", [serviceId]) as any
   return op ?? null
 }
 
-async function ensureOperation(s: any, mode: string) {
+export async function ensureOperation(s: any, mode: string) {
   await getPool().query(
     `INSERT IGNORE INTO registrar_operations (id, service_id, operation, domain, provider, mode, client_ref, status) VALUES (?, ?, 'register', ?, 'hostinger', ?, ?, 'pending')`,
     [randomUUID(), s.id, s.domain, mode, `vh-register-${s.id}`.slice(0, 64)])
@@ -115,29 +114,29 @@ async function ensureOperation(s: any, mode: string) {
   return op
 }
 
-async function event(opId: string, kind: string, r: { http?: number | null; outcome?: string | null; message?: string | null; actor?: string | null }) {
+export async function event(opId: string, kind: string, r: { http?: number | null; outcome?: string | null; message?: string | null; actor?: string | null }) {
   await getPool().query('INSERT INTO registrar_operation_events (id, operation_id, kind, http_status, outcome, message, actor_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
     [randomUUID(), opId, kind, r.http ?? null, r.outcome ?? null, r.message ? clean(r.message) : null, r.actor ?? null])
 }
 
-async function setOp(opId: string, patch: Record<string, unknown>) {
+export async function setOp(opId: string, patch: Record<string, unknown>) {
   const keys = Object.keys(patch)
   if (!keys.length) return
   await getPool().query(`UPDATE registrar_operations SET ${keys.map(k => `\`${k}\` = ?`).join(', ')} WHERE id = ?`, [...keys.map(k => patch[k] ?? null), opId])
 }
 
 /** Reserva exclusiva da operação (duplo clique, dois administradores, dois separadores). */
-async function lock(opId: string) {
+export async function lock(opId: string) {
   const [r] = await getPool().query(`UPDATE registrar_operations SET locked_until = CURRENT_TIMESTAMP(6) + INTERVAL ${LOCK_SECONDS} SECOND
     WHERE id = ? AND (locked_until IS NULL OR locked_until < CURRENT_TIMESTAMP(6))`, [opId]) as any
   if (!r.affectedRows) throw new FlowError('Já há um pedido em curso para este domínio. Aguarde e consulte o estado.', 409, { code: 'busy' })
 }
-const unlock = (opId: string) => getPool().query('UPDATE registrar_operations SET locked_until = NULL WHERE id = ?', [opId])
+export const unlock = (opId: string) => getPool().query('UPDATE registrar_operations SET locked_until = NULL WHERE id = ?', [opId])
 
 /* ───────────── Fornecedor: preço, portefólio, contactos ───────────── */
 
-const isRegistered = (d: DomainDetails | null) => !!d && (!!d.registered_at || /^(active|registered)$/i.test(String(d.status ?? '')))
-const VERIFY_MSG: Record<string, string> = {
+export const isRegistered = (d: DomainDetails | null) => !!d && (!!d.registered_at || /^(active|registered)$/i.test(String(d.status ?? '')))
+export const VERIFY_MSG: Record<string, string> = {
   manual_review: 'A Hostinger está a rever a encomenda (verificação interna). Não há nada a fazer: consulte o estado mais tarde.',
   sms_code: 'A Hostinger enviou um código por SMS para o telefone do titular: introduza-o no hPanel (Domínios).',
   contact_verification: 'O registo aguarda a verificação do contacto do titular: conclua-a no hPanel (Domínios); o registo continua depois.',
@@ -352,7 +351,7 @@ export interface ActionResult {
   general?: boolean; generalMessage?: string
 }
 const NO_PURCHASE = 'Nenhum pedido de compra foi enviado.'
-const UNCONFIRMED = 'Resultado por confirmar. Consulte o estado na Hostinger antes de repetir.'
+export const UNCONFIRMED = 'Resultado por confirmar. Consulte o estado na Hostinger antes de repetir.'
 
 async function activateRegistered(s: any, opId: string, ref: string | null, client: HostingerClient, actor: string | null) {
   await setOp(opId, { status: 'succeeded', provider_ref: ref, provider_status: 'registered', message: 'Registo confirmado pela Hostinger.' })
@@ -362,7 +361,7 @@ async function activateRegistered(s: any, opId: string, ref: string | null, clie
   await applyNameserversInternal(s, opId, client, actor)
 }
 
-async function applyNameserversInternal(s: any, opId: string, client: HostingerClient, actor: string | null) {
+export async function applyNameserversInternal(s: any, opId: string, client: HostingerClient, actor: string | null) {
   const { ns } = await nameserversFor(s)
   try {
     const r = await client.setNameservers(s.domain, ns)
@@ -642,16 +641,13 @@ export async function releaseAfterReview(serviceId: string, note: string, adminI
 export async function checkDns(serviceId: string): Promise<{ status: 'pending' | 'confirmed'; found: string[] }> {
   const s = await loadService(serviceId)
   const op = await getOperation(serviceId)
-  const { ns } = await nameserversFor(s)
-  let found: string[] = []
-  try {
-    const res = new Resolver({ timeout: 4000, tries: 1 })
-    found = (await res.resolveNs(s.domain)).map(x => x.toLowerCase().replace(/\.$/, ''))
-  } catch { found = [] }
-  const want = ns.map(x => x.toLowerCase())
-  const status = found.length > 0 && want.every(x => found.includes(x)) ? 'confirmed' : 'pending'
+  const { ns, useDefault } = await nameserversFor(s)
+  const { checkDns: probe, checkDelegation } = await import('@/lib/dns/probe')
+  // ViralizaHost: delegação + SOA autoritativo em ns1/ns2; externos: só a delegação escolhida
+  const r = useDefault ? await probe(s.domain, ns) : await checkDelegation(s.domain, ns)
+  const status = r.verdict === 'ok' ? 'confirmed' : 'pending'
   if (op) await getPool().query('UPDATE registrar_operations SET dns_status = ?, dns_checked_at = CURRENT_TIMESTAMP(6) WHERE id = ?', [status, op.id])
-  return { status, found }
+  return { status, found: r.delegation }
 }
 
 /** Resumo para a lista de encomendas (sem chamadas ao fornecedor). */

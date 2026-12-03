@@ -1,3 +1,5 @@
+import DomainProgressCard from '@/components/dashboard/DomainProgressCard'
+import { clientDomainProgress } from '@/lib/commerce/domain-progress'
 import Link from 'next/link'
 import { notFound, redirect } from 'next/navigation'
 import { CheckCircle2, Clock, FileText, LifeBuoy } from 'lucide-react'
@@ -41,6 +43,7 @@ export default async function OrderPage({ params, searchParams }: { params: Prom
   const canPay = (order.payment_status === 'unpaid' || order.payment_status === 'failed') && order.status !== 'cancelled' && !legacyHeld && invoice && invoice.status !== 'cancelled'
   /* eslint-enable @typescript-eslint/no-explicit-any */
   const a = activationState(order, domainItems)
+  const domainProgress = order.payment_status === 'paid' ? (await clientDomainProgress(user.id).catch(() => [])).filter(d => d.orderId === order.id) : []
   const box = 'rounded-2xl border border-[#E5E7EB] bg-white shadow-sm p-5'
   return (
     <div className="max-w-4xl space-y-5">
@@ -96,6 +99,13 @@ export default async function OrderPage({ params, searchParams }: { params: Prom
           </div>
         )}
       </div>
+
+      {domainProgress.length > 0 && (
+        <div className={box} data-testid="order-domain-progress">
+          <p className="text-xs font-black text-[#64748B] uppercase tracking-widest mb-1">Progresso do domínio</p>
+          {domainProgress.map(d => <DomainProgressCard key={d.serviceId} item={d} />)}
+        </div>
+      )}
 
       <div className={box}>
         <p className="text-xs font-black text-[#64748B] uppercase tracking-widest mb-3">Serviços</p>
