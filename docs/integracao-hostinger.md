@@ -244,3 +244,41 @@ Quando a compra devolve erro/timeout mas a Hostinger já criou a assinatura (o d
 - **Compra bloqueada** enquanto existir a assinatura ou o resultado do pedido anterior estiver por confirmar.
 - **Um só pedido:** o setup é reservado atomicamente (duplo clique, dois separadores). Resposta inconclusiva (5xx/timeout) → «conclusão pedida — por confirmar»: não é repetido, só se consulta.
 - **«Registado» só com confirmação** da Hostinger (nova consulta depois do setup). Ensaio: `scripts/mariadb/rehearsal/hostinger-setup-e2e.mjs`.
+
+## Entrega automatizada de domínios («Aprovar e entregar domínio»)
+
+Fluxo: **encomenda → pagamento confirmado → aprovação do administrador (1 ação) → registo → nameservers → DNS → «Os meus domínios»**.
+A confirmação do pagamento continua separada da aprovação que autoriza a compra no fornecedor.
+
+**Validação antes de comprar** (painel, `delivery.checks`): domínio, preço confirmado, dados do titular, perfil WHOIS e nameservers escolhidos. O que bloqueia é listado e os dados preenchidos são preservados.
+
+**Aprovação** (`POST /api/admin/registrar/hostinger {action:'deliver'}`): reserva a operação de forma atómica (bloqueio de 120 s + reservas de compra/setup) e executa só o que falta, consultando sempre o fornecedor antes de repetir:
+
+| Estado | Passo |
+| --- | --- |
+| Sem compra e tudo confirmado | um único pedido de compra |
+| Subscrição `pending_setup` | conclui o registo com o perfil WHOIS validado |
+| Timeout / erro inconclusivo / estado pendente | consulta o fornecedor (`reconcile`) antes de qualquer nova tentativa |
+| Já registado | associa e segue para o DNS |
+
+«Registado» só aparece depois da confirmação do registador.
+
+**DNS** (`runDns`, retomável com `resume_dns` – nunca repete compra nem registo):
+
+| Modo | Escolha do cliente | Comportamento |
+| --- | --- | --- |
+| `hosting` | domínio + alojamento ViralizaHost | espera o aprovisionamento do WHM (que cria a zona) e verifica; nunca cria zona paralela; `afterHostingProvisioned` retoma automaticamente |
+| `viraliza` | só domínio, DNS ViralizaHost | consulta o WHM (`dumpzone`) e cria a zona (`adddns`) apenas se faltar; `domain_zones` garante uma zona por domínio; após erro confirma se a zona foi criada |
+| `external` | nameservers externos | aplica e verifica a delegação; a zona é gerida pelo fornecedor externo |
+
+Verificação (`src/lib/dns/probe.ts`): delegação pública + SOA autoritativo em `ns1` e `ns2`. Veredictos: `ok`, `propagating`, `zone_missing` (REFUSED/NXDOMAIN/…), `wrong_delegation`, `unreachable`. Falha de DNS → «Domínio registado · DNS pendente» + «Retomar configuração DNS». Sem destino de alojamento definido, site e e-mail ficam por configurar (não se inventam IPs).
+
+**Cliente** (`/domains`, `/orders/[id]`): progresso pagamento → registo → DNS → alojamento; nameservers, expiração, «Verificar DNS» (`POST /api/client/domains`, só leitura, restrito ao dono) e renovação. Pedidos de verificação de contacto aparecem com instruções.
+
+**Ensaios**: `scripts/mariadb/rehearsal/domain-delivery-e2e.mjs` (70 verificações; Hostinger + WHM simulados com DNS autoritativo UDP) e `scripts/registrar/dns-probe.test.mjs`. Variáveis só de ensaio: `VH_DNS_TEST=1`, `DNS_TEST_RESOLVER`, `DNS_TEST_SERVERS` (ignoradas em produção sem `VH_DNS_TEST=1`).
+
+**Destino do DNS (`adddns`)**: o contrato da função assume `ip` obrigatório (não foi possível confirmar na documentação do cPanel a partir do ambiente de desenvolvimento, nem num WHM real). Por isso, **sem destino definido não se envia `adddns`**: o domínio fica «Registado · DNS pendente» na fase `awaiting_destination`. O painel pede o IPv4 público do servidor de alojamento (campo «Destino do site e e-mail»; privados, loopback e reservados são recusados) e «Retomar configuração DNS» repete só o DNS (`resume_dns` / `deliver` aceitam `destinationIp`). Se já existir uma conta de alojamento do cliente para o domínio, usa-se o seu IP.
+
+**Bloqueio expirado (120 s)**: cada operação guarda um `lock_token`; só o dono liberta o bloqueio. Se expirar com a 1.ª operação em curso: a compra não se repete (reserva atómica `submitted`; a 2.ª consulta o fornecedor e a escrita tardia da 1.ª não repõe o estado), e a zona não se duplica (reserva atómica em `domain_zones`; reserva `creating` com menos de 300 s impede um 2.º `adddns`). Ensaios na secção 12 de `domain-delivery-e2e.mjs`.
+
+**Limitações**: o contrato real do `adddns` (obrigatoriedade de `ip`) por confirmar num servidor real; o estado `pending_setup` do fornecedor foi validado só no simulador (a evidência real da assinatura 37044019 exige a consulta, só de leitura, com o token de produção, que não existe neste ambiente); a verificação de DNS real depende de propagação.

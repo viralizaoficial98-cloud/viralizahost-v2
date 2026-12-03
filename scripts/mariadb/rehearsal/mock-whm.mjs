@@ -20,11 +20,27 @@
  */
 import https from 'node:https'
 import { readFileSync, appendFileSync } from 'node:fs'
+import { dnsServer } from './dns-wire.mjs'
 
 const args = Object.fromEntries(process.argv.slice(2).map(a => { const [k, ...v] = a.replace(/^--/, '').split('='); return [k, v.join('=')] }))
 const PORT = Number(args.port || 2087)
 const TOKEN = process.env.MOCK_WHM_TOKEN || 'token-de-ensaio'
 const now = Math.floor(Date.now() / 1000)
+// ── Zonas DNS e servidores autoritativos (ns1 → UDP 12053, ns2 → UDP 12054): SOA se a zona existe, REFUSED se não ──
+const zones = new Map()                 // domínio → { ip|null, createdAt }
+const counters = { adddns: 0, adddnsNoIp: 0, createacct: 0, dumpzone: 0 }
+let slowZoneMs = 0   // /_slowzone?ms=: o adddns demora (simula uma operação lenta para o ensaio do bloqueio)
+const dnsMode = { ns1: 'ok', ns2: 'ok' } // ok | refuse (recusa mesmo com zona) | drop (sem resposta)
+let failZoneOnce = new Set()             // domínios cujo PRÓXIMO adddns cria a zona mas responde com erro (falha após a criação)
+for (const [ns, port] of [['ns1', Number(process.env.MOCK_DNS_NS1_PORT || 12053)], ['ns2', Number(process.env.MOCK_DNS_NS2_PORT || 12054)]]) {
+  dnsServer(port, (name, type) => {
+    if (dnsMode[ns] === 'drop') return 'drop'
+    if (dnsMode[ns] === 'refuse' || !zones.has(name)) return { rcode: 5 }
+    if (type === 'SOA') return { soa: { mname: `${ns}.viralizahost.com`, rname: 'hostmaster.viralizahost.com', serial: 2026120100 } }
+    if (type === 'NS') return { ns: ['ns1.viralizahost.com', 'ns2.viralizahost.com'] }
+    return {}
+  }, `WHM DNS ${ns}`)
+}
 const acct = (user, domain, email, plan, extra = {}) => ({ user, domain, email, plan, diskused: '120M', disklimit: '20480M', ip: '10.0.0.10', suspended: 0, maxpop: '10', maxsub: '5', maxsql: '5', maxftp: '5', phpversion: 'ea-php82', suspendreason: '', unix_startdate: now - 86400 * 200, owner: 'root', partition: 'home', theme: 'jupiter', uuid: `uuid-${user}`, ...extra })
 // Contas existentes no servidor (cenários de importação)
 const accounts = new Map([
@@ -68,6 +84,14 @@ async function handle(req, res, raw) {
   // Registo: função, método e NOMES dos parâmetros (no URL e no corpo) — nunca valores
   if (args.log) appendFileSync(args.log, JSON.stringify({ t: new Date().toISOString(), fn, method: req.method, params: Object.keys(inUrl), body: req.method === 'POST' ? [...new URLSearchParams(raw).keys()] : [] }) + '\n')
   const send = (body, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)) }
+  // Controlos de ensaio (sem autenticação): /json-api/_zones, _zones_clear, _dns?ns1=…&ns2=…, _failzone?domain=, _zone_add?domain=, _zone_del?domain=
+  if (fn === '_zones') return send({ zones: [...zones.keys()], counters, dnsMode })
+  if (fn === '_slowzone') { slowZoneMs = Number(q.ms || 0); return send({ slowZoneMs }) }
+  if (fn === '_dns') { for (const k of ['ns1', 'ns2']) if (q[k]) dnsMode[k] = q[k]; return send({ dnsMode }) }
+  if (fn === '_failzone') { failZoneOnce.add(q.domain); return send({ ok: true }) }
+  if (fn === '_zone_add') { zones.set(q.domain, { ip: null, createdAt: Date.now() }); return send({ ok: true }) }
+  if (fn === '_zone_del') { zones.delete(q.domain); return send({ ok: true }) }
+  if (fn === '_counters_reset') { for (const k of Object.keys(counters)) counters[k] = 0; return send({ ok: true }) }
   if (req.headers.authorization !== `whm root:${TOKEN}`) return send({ cpanelresult: { error: 'Access denied' } }, 403)
   switch (fn) {
     case 'version': return send(ok({ version: '11.120.0.10' }))
@@ -95,7 +119,9 @@ async function handle(req, res, raw) {
       if (/retentar/.test(q.domain) && !failedOnce.has(q.domain)) { failedOnce.add(q.domain); return send(fail('Simulated transient failure')) }
       if (accounts.has(q.username)) return send(fail(`Sorry, a group for that username (${q.username}) already exists.`))
       if ([...accounts.values()].some(a => a.domain === q.domain)) return send(fail(`(XID x) The domain "${q.domain}" already exists in the userdata.`))
+      counters.createacct++
       accounts.set(q.username, acct(q.username, q.domain, q.contactemail, q.plan, q.quota ? { disklimit: `${q.quota}M`, diskused: '0M' } : {}))
+      if (!/semzona/.test(q.domain)) zones.set(q.domain, { ip: '10.0.0.10', createdAt: Date.now() })   // o createacct cria a zona (como o cPanel real)
       return send(ok({}, { metadata: { result: 1, reason: 'Account Creation Ok', version: 1 } }))
     }
     case 'create_user_session': {
@@ -107,6 +133,22 @@ async function handle(req, res, raw) {
       if (!accounts.has(q.user) && !String(q.user).includes('@')) return send(fail(`User "${q.user}" does not exist.`))
       return send(ok())
     }
+    case 'dumpzone': {
+      counters.dumpzone++
+      return zones.has(q.domain) ? send(ok({ zone: [{ record: [{ type: 'SOA', name: q.domain }] }] })) : send(fail(`Zone for ${q.domain} does not exist.`))
+    }
+    case 'adddns': {
+      counters.adddns++
+      if (slowZoneMs) await new Promise(r => setTimeout(r, slowZoneMs))
+      if (!q.domain) return send(fail('domain is required'))
+      // Contrato assumido do adddns (docs cPanel): `ip` é obrigatório. A aplicação não deve chegar aqui sem destino.
+      if (!q.ip) { counters.adddnsNoIp++; return send(fail('The "ip" parameter is required.')) }
+      if (zones.has(q.domain)) return send(fail(`The zone ${q.domain} already exists.`))
+      zones.set(q.domain, { ip: q.ip || null, createdAt: Date.now() })
+      if (failZoneOnce.delete(q.domain)) return send(fail('Simulated failure after zone creation'), 500)   // a zona FOI criada, a resposta falha
+      return send(ok({}))
+    }
+    case 'listzones': return send(ok({ zone: [...zones.keys()].map(domain => ({ domain })) }))
     case 'suspendacct': case 'unsuspendacct': case 'removeacct': return send(ok())
     // ── Revenda ──
     case 'verify_new_username': return send(accounts.has(q.user) || !/^[a-z][a-z0-9]{0,15}$/.test(q.user || '') ? fail(`The name "${q.user}" is not available.`) : ok({}))

@@ -1,6 +1,5 @@
 import 'server-only'
 import { createHash, createHmac, randomUUID } from 'node:crypto'
-import { Resolver } from 'node:dns/promises'
 import { getPool } from '@/lib/db/pool'
 import { getDefaultNameservers } from '@/lib/commerce/nameserver-settings'
 import { RegistrarTimeout } from './types'
@@ -27,7 +26,7 @@ import { HostingerError, hostingerAdapter, type DomainDetails, type HostingerCli
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const LOCK_SECONDS = 120
 const sha = (s: string) => createHash('sha256').update(s).digest('hex')
-const clean = (s: unknown) => String(s ?? '').replace(/Bearer\s+\S+/gi, 'Bearer [oculto]').replace(/https?:\/\/\S+/g, '[url]').slice(0, 480)
+export const clean = (s: unknown) => String(s ?? '').replace(/Bearer\s+\S+/gi, 'Bearer [oculto]').replace(/https?:\/\/\S+/g, '[url]').slice(0, 480)
 
 export class FlowError extends Error { constructor(message: string, public status = 400, public extra: Record<string, unknown> = {}) { super(message) } }
 
@@ -39,7 +38,7 @@ export const OWNER_LABEL: Record<keyof Owner, string> = { first_name: 'Nome', la
  *  extensão/país: devolve-os num 422 (errors.whois_details), que mostramos para correcção. */
 const OWNER_REQUIRED: (keyof Owner)[] = ['first_name', 'last_name', 'email', 'phone', 'address', 'city', 'country']
 
-async function loadOwner(profileId: string): Promise<Owner> {
+export async function loadOwner(profileId: string): Promise<Owner> {
   const [[r]] = await getPool().query(
     `SELECT p.email, p.full_name, p.phone, p.country, c.address, c.city, c.state, c.postal_code, c.company_name, c.tax_id
      FROM profiles p LEFT JOIN clients c ON c.profile_id = p.id WHERE p.id = ?`, [profileId]) as any
@@ -52,7 +51,7 @@ async function loadOwner(profileId: string): Promise<Owner> {
     state: String(r?.state ?? '').trim(), zip: String(r?.postal_code ?? '').trim(), country: String(r?.country ?? '').trim().toUpperCase(), tax_id: String(r?.tax_id ?? '').trim(),
   }
 }
-function ownerMissing(o: Owner): (keyof Owner)[] {
+export function ownerMissing(o: Owner): (keyof Owner)[] {
   const bad: (keyof Owner)[] = []
   for (const f of OWNER_REQUIRED) if (!o[f]) bad.push(f)
   if (o.phone && !/^\+?\d{9,15}$/.test(o.phone)) bad.push('phone')
@@ -77,7 +76,7 @@ export async function saveOwner(serviceId: string, input: Partial<Record<keyof O
 
 /* ───────────── Serviço e operação ───────────── */
 
-async function loadService(serviceId: string) {
+export async function loadService(serviceId: string) {
   const [[s]] = await getPool().query(
     `SELECT s.id, s.order_id, s.profile_id, s.service_type, s.domain, s.provisioning_status, s.renews_service_id,
        oi.years, oi.domain_operation, oi.domain_name AS item_domain, oi.nameservers AS item_ns, o.order_number, o.payment_status, o.ns1, o.ns2, o.ns3, o.ns4
@@ -88,7 +87,7 @@ async function loadService(serviceId: string) {
   return s
 }
 
-async function nameserversFor(s: any): Promise<{ ns: string[]; useDefault: boolean }> {
+export async function nameserversFor(s: any): Promise<{ ns: string[]; useDefault: boolean }> {
   try {
     const it = s.item_ns ? (typeof s.item_ns === 'string' ? JSON.parse(s.item_ns) : s.item_ns) : null
     if (Array.isArray(it?.ns) && it.ns.length >= 2) return { ns: it.ns, useDefault: it.useDefault !== false }
@@ -97,12 +96,12 @@ async function nameserversFor(s: any): Promise<{ ns: string[]; useDefault: boole
   return ns.length >= 2 ? { ns, useDefault: false } : { ns: await getDefaultNameservers(), useDefault: true }
 }
 
-async function getOperation(serviceId: string) {
+export async function getOperation(serviceId: string) {
   const [[op]] = await getPool().query("SELECT * FROM registrar_operations WHERE service_id = ? AND operation = 'register'", [serviceId]) as any
   return op ?? null
 }
 
-async function ensureOperation(s: any, mode: string) {
+export async function ensureOperation(s: any, mode: string) {
   await getPool().query(
     `INSERT IGNORE INTO registrar_operations (id, service_id, operation, domain, provider, mode, client_ref, status) VALUES (?, ?, 'register', ?, 'hostinger', ?, ?, 'pending')`,
     [randomUUID(), s.id, s.domain, mode, `vh-register-${s.id}`.slice(0, 64)])
@@ -115,29 +114,40 @@ async function ensureOperation(s: any, mode: string) {
   return op
 }
 
-async function event(opId: string, kind: string, r: { http?: number | null; outcome?: string | null; message?: string | null; actor?: string | null }) {
+export async function event(opId: string, kind: string, r: { http?: number | null; outcome?: string | null; message?: string | null; actor?: string | null }) {
   await getPool().query('INSERT INTO registrar_operation_events (id, operation_id, kind, http_status, outcome, message, actor_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
     [randomUUID(), opId, kind, r.http ?? null, r.outcome ?? null, r.message ? clean(r.message) : null, r.actor ?? null])
 }
 
-async function setOp(opId: string, patch: Record<string, unknown>) {
+export async function setOp(opId: string, patch: Record<string, unknown>) {
   const keys = Object.keys(patch)
   if (!keys.length) return
   await getPool().query(`UPDATE registrar_operations SET ${keys.map(k => `\`${k}\` = ?`).join(', ')} WHERE id = ?`, [...keys.map(k => patch[k] ?? null), opId])
 }
 
-/** Reserva exclusiva da operação (duplo clique, dois administradores, dois separadores). */
-async function lock(opId: string) {
-  const [r] = await getPool().query(`UPDATE registrar_operations SET locked_until = CURRENT_TIMESTAMP(6) + INTERVAL ${LOCK_SECONDS} SECOND
-    WHERE id = ? AND (locked_until IS NULL OR locked_until < CURRENT_TIMESTAMP(6))`, [opId]) as any
-  if (!r.affectedRows) throw new FlowError('Já há um pedido em curso para este domínio. Aguarde e consulte o estado.', 409, { code: 'busy' })
+/** Escrita de quem esperava a resposta do fornecedor: se o bloqueio expirou e outra operação já confirmou/reconciliou, não repõe um estado antigo. */
+async function setOpIfSubmitted(opId: string, patch: Record<string, unknown>) {
+  const keys = Object.keys(patch)
+  await getPool().query(`UPDATE registrar_operations SET ${keys.map(k => `\`${k}\` = ?`).join(', ')} WHERE id = ? AND status = 'submitted'`, [...keys.map(k => patch[k] ?? null), opId])
 }
-const unlock = (opId: string) => getPool().query('UPDATE registrar_operations SET locked_until = NULL WHERE id = ?', [opId])
+
+/** Reserva exclusiva da operação (duplo clique, dois administradores, dois separadores). */
+export async function lock(opId: string): Promise<string> {
+  const token = randomUUID()
+  const [r] = await getPool().query(`UPDATE registrar_operations SET locked_until = CURRENT_TIMESTAMP(6) + INTERVAL ${LOCK_SECONDS} SECOND, lock_token = ?
+    WHERE id = ? AND (locked_until IS NULL OR locked_until < CURRENT_TIMESTAMP(6))`, [token, opId]) as any
+  if (!r.affectedRows) throw new FlowError('Já há um pedido em curso para este domínio. Aguarde e consulte o estado.', 409, { code: 'busy' })
+  return token
+}
+/** Só liberta o bloqueio quem o detém: se expirou e outra operação o tomou, não o apaga. */
+export const unlock = (opId: string, token?: string) => token
+  ? getPool().query('UPDATE registrar_operations SET locked_until = NULL, lock_token = NULL WHERE id = ? AND lock_token = ?', [opId, token])
+  : getPool().query('UPDATE registrar_operations SET locked_until = NULL, lock_token = NULL WHERE id = ?', [opId])
 
 /* ───────────── Fornecedor: preço, portefólio, contactos ───────────── */
 
-const isRegistered = (d: DomainDetails | null) => !!d && (!!d.registered_at || /^(active|registered)$/i.test(String(d.status ?? '')))
-const VERIFY_MSG: Record<string, string> = {
+export const isRegistered = (d: DomainDetails | null) => !!d && (!!d.registered_at || /^(active|registered)$/i.test(String(d.status ?? '')))
+export const VERIFY_MSG: Record<string, string> = {
   manual_review: 'A Hostinger está a rever a encomenda (verificação interna). Não há nada a fazer: consulte o estado mais tarde.',
   sms_code: 'A Hostinger enviou um código por SMS para o telefone do titular: introduza-o no hPanel (Domínios).',
   contact_verification: 'O registo aguarda a verificação do contacto do titular: conclua-a no hPanel (Domínios); o registo continua depois.',
@@ -352,7 +362,7 @@ export interface ActionResult {
   general?: boolean; generalMessage?: string
 }
 const NO_PURCHASE = 'Nenhum pedido de compra foi enviado.'
-const UNCONFIRMED = 'Resultado por confirmar. Consulte o estado na Hostinger antes de repetir.'
+export const UNCONFIRMED = 'Resultado por confirmar. Consulte o estado na Hostinger antes de repetir.'
 
 async function activateRegistered(s: any, opId: string, ref: string | null, client: HostingerClient, actor: string | null) {
   await setOp(opId, { status: 'succeeded', provider_ref: ref, provider_status: 'registered', message: 'Registo confirmado pela Hostinger.' })
@@ -362,7 +372,7 @@ async function activateRegistered(s: any, opId: string, ref: string | null, clie
   await applyNameserversInternal(s, opId, client, actor)
 }
 
-async function applyNameserversInternal(s: any, opId: string, client: HostingerClient, actor: string | null) {
+export async function applyNameserversInternal(s: any, opId: string, client: HostingerClient, actor: string | null) {
   const { ns } = await nameserversFor(s)
   try {
     const r = await client.setNameservers(s.domain, ns)
@@ -417,14 +427,14 @@ export async function validateOwner(serviceId: string, adminId: string): Promise
     const fields: FieldMessage[] = miss.map(f => ({ field: f, key: f, message: f === 'phone' ? 'Telefone — Verifique o indicativo e o número local.' : `${OWNER_LABEL[f]} — Campo obrigatório. Preencha-o antes de validar.` }))
     return { ok: false, outcome: 'needs_correction', stage: 'validation_rejected', purchaseSent: false, canRetry: true, fields, message: `${NO_PURCHASE} Faltam ou estão inválidos ${fields.length} campo(s) do titular.` }
   }
-  await lock(op.id)
+  const lk = await lock(op.id)
   try {
     const w = await ensureWhois(h.client, s.profile_id, h.extension, owner, adminId, op.id)
     if ('rejected' in w) return await whoisRejected(op.id, s.order_number, w, undefined, adminId)
     if ('temporary' in w) return { ok: false, outcome: 'temporary', stage: 'temporary', purchaseSent: false, canRetry: true, message: `${w.message} ${NO_PURCHASE}` }
     await clearWhoisReview(op.id)
     return { ok: true, outcome: 'validated', stage: 'ok', purchaseSent: false, message: `Dados do titular aceites pela Hostinger${w.reused ? ' (perfil existente reutilizado)' : ''}. ${NO_PURCHASE}` }
-  } finally { await unlock(op.id) }
+  } finally { await unlock(op.id, lk) }
 }
 
 /** Compra autorizada. confirmToken tem de corresponder ao que o administrador viu. */
@@ -433,7 +443,7 @@ export async function purchase(serviceId: string, confirmToken: string, adminId:
   const h = await hostingerForDomain(s.domain)
   if ('error' in h) throw new FlowError(h.error, 409)
   const op = await ensureOperation(s, h.mode)
-  await lock(op.id)
+  const lk = await lock(op.id)
   try {
     const p = await preview(serviceId)  // revalida tudo no servidor (pagamento, portefólio, disponibilidade, custo, titular)
     if (p.next !== 'purchase') return { ok: false, outcome: p.next, message: p.blockers[0] ?? p.notes[0] ?? 'Compra não permitida neste estado.', preview: p }
@@ -454,33 +464,33 @@ export async function purchase(serviceId: string, confirmToken: string, adminId:
       r = await h.client.purchase({ domain: p.domain, item_id: p.cost!.itemId, payment_method_id: p.paymentMethod!.id, domain_contacts: contacts })
     } catch (e) {
       const timeout = e instanceof RegistrarTimeout
-      await setOp(op.id, { status: 'unknown', provider_status: 'no_response', message: timeout ? 'Compra sem resposta (timeout): consultar o portefólio antes de qualquer nova tentativa.' : 'Ligação perdida durante a compra: consultar o portefólio.' })
+      await setOpIfSubmitted(op.id, { status: 'unknown', provider_status: 'no_response', message: timeout ? 'Compra sem resposta (timeout): consultar o portefólio antes de qualquer nova tentativa.' : 'Ligação perdida durante a compra: consultar o portefólio.' })
       await event(op.id, 'purchase_response', { outcome: 'unknown', message: (e as Error).message, actor: adminId })
       return { ok: false, outcome: 'unknown', stage: 'purchase_unconfirmed', purchaseSent: true, canRetry: false, message: UNCONFIRMED }
     }
     const order = (r.json as any)?.data ?? r.json ?? {}
     const orderId = order?.id != null ? String(order.id) : null
     if (r.status === 202) {
-      await setOp(op.id, { provider_order_id: orderId, provider_status: 'payment_pending', message: 'Pagamento à Hostinger em processamento (HTTP 202): o domínio ainda não está registado.' })
+      await setOpIfSubmitted(op.id, { provider_order_id: orderId, provider_status: 'payment_pending', message: 'Pagamento à Hostinger em processamento (HTTP 202): o domínio ainda não está registado.' })
       await event(op.id, 'purchase_response', { http: 202, outcome: 'payment_pending', message: `encomenda ${orderId ?? '?'}`, actor: adminId })
       return { ok: true, outcome: 'payment_pending', stage: 'ok', purchaseSent: true, message: 'A Hostinger está a processar o pagamento (HTTP 202). O domínio ainda não está registado: use «Consultar estado na Hostinger» mais tarde.' }
     }
     if (r.status >= 200 && r.status < 300) {
-      await setOp(op.id, { provider_order_id: orderId, provider_status: String(order?.status ?? 'ordered').slice(0, 64), message: 'Encomenda criada na Hostinger; a confirmar o registo.' })
+      await setOpIfSubmitted(op.id, { provider_order_id: orderId, provider_status: String(order?.status ?? 'ordered').slice(0, 64), message: 'Encomenda criada na Hostinger; a confirmar o registo.' })
       await event(op.id, 'purchase_response', { http: r.status, outcome: 'ordered', message: `encomenda ${orderId ?? '?'} ${order?.status ?? ''}`, actor: adminId })
       return await reconcileLocked(s, op.id, h.client, adminId)
     }
     const err = h.client.errorOf(r)
     if (r.status >= 500 || r.status === 0 || r.status === 409) {
-      await setOp(op.id, { status: 'unknown', provider_status: `http_${r.status}`, message: `Resposta ambígua (HTTP ${r.status}): consultar o portefólio.` })
+      await setOpIfSubmitted(op.id, { status: 'unknown', provider_status: `http_${r.status}`, message: `Resposta ambígua (HTTP ${r.status}): consultar o portefólio.` })
       await event(op.id, 'purchase_response', { http: r.status, outcome: 'unknown', message: err.message, actor: adminId })
       return { ok: false, outcome: 'unknown', stage: 'purchase_unconfirmed', purchaseSent: true, canRetry: false, message: UNCONFIRMED }
     }
     // 401/422/…: recusado — nada comprado; pode voltar a tentar depois de corrigir
-    await setOp(op.id, { status: 'failed', provider_status: `http_${r.status}`, message: `Recusado pela Hostinger: ${clean(err.message)}` })
+    await setOpIfSubmitted(op.id, { status: 'failed', provider_status: `http_${r.status}`, message: `Recusado pela Hostinger: ${clean(err.message)}` })
     await event(op.id, 'purchase_response', { http: r.status, outcome: 'failed', message: err.message, actor: adminId })
     return { ok: false, outcome: 'failed', stage: 'purchase_rejected', purchaseSent: true, canRetry: true, message: `A Hostinger recusou o pedido de compra (HTTP ${r.status}). Nada foi comprado. Referência: ${s.order_number}.`, reference: s.order_number }
-  } finally { await unlock(op.id) }
+  } finally { await unlock(op.id, lk) }
 }
 
 async function reconcileLocked(s: any, opId: string, client: HostingerClient, actor: string | null): Promise<ActionResult> {
@@ -536,8 +546,8 @@ export async function reconcile(serviceId: string, adminId: string | null): Prom
   if ('error' in h) throw new FlowError(h.error, 409)
   const op = await ensureOperation(s, h.mode)
   if (op.status === 'succeeded') return { ok: true, outcome: 'registered', message: 'Já confirmado pela Hostinger.' }
-  await lock(op.id)
-  try { return await reconcileLocked(s, op.id, h.client, adminId) } finally { await unlock(op.id) }
+  const lk = await lock(op.id)
+  try { return await reconcileLocked(s, op.id, h.client, adminId) } finally { await unlock(op.id, lk) }
 }
 
 /** Domínio já pago a aguardar configuração (assinatura existente): conclui o registo com POST /portfolio/{domain}/setup, sem nova compra.
@@ -549,7 +559,7 @@ export async function completeSetup(serviceId: string, confirmToken: string, adm
   const h = await hostingerForDomain(s.domain)
   if ('error' in h) throw new FlowError(h.error, 409)
   const op = await ensureOperation(s, h.mode)
-  await lock(op.id)
+  const lk = await lock(op.id)
   try {
     const p = await preview(serviceId, { whoisId })
     if (p.next === 'link' || (p.next === 'done')) return await reconcileLocked(s, op.id, h.client, adminId)
@@ -573,7 +583,7 @@ export async function completeSetup(serviceId: string, confirmToken: string, adm
     let r
     try { r = await h.client.setup(s.domain, { domain_contacts: contacts }) }
     catch (e) {
-      await setOp(op.id, { provider_status: 'setup_unconfirmed', message: 'Pedido de conclusão sem resposta: consulte o estado (não é repetido automaticamente).' })
+      await setOpIfSubmitted(op.id, { provider_status: 'setup_unconfirmed', message: 'Pedido de conclusão sem resposta: consulte o estado (não é repetido automaticamente).' })
       await event(op.id, 'setup', { outcome: 'unknown', message: (e as Error).message, actor: adminId })
       const c = await reconcileLocked(s, op.id, h.client, adminId)
       return c.outcome === 'registered' ? c : { ok: false, outcome: 'unknown', stage: 'purchase_unconfirmed', purchaseSent: false, canRetry: false, message: `${e instanceof RegistrarTimeout ? 'A Hostinger não respondeu ao pedido de conclusão.' : 'Ligação perdida durante o pedido de conclusão.'} ${c.message} Nenhuma nova compra foi feita.` }
@@ -585,7 +595,7 @@ export async function completeSetup(serviceId: string, confirmToken: string, adm
     const err = h.client.errorOf(r)
     await event(op.id, 'setup', { http: r.status, outcome: r.status >= 500 || r.status === 0 || r.status === 409 ? 'unknown' : 'failed', message: err.message, actor: adminId })
     if (r.status >= 500 || r.status === 0 || r.status === 409) {
-      await setOp(op.id, { provider_status: 'setup_unconfirmed', message: `Resposta ambígua ao pedido de conclusão (HTTP ${r.status}): consulte o estado.` })
+      await setOpIfSubmitted(op.id, { provider_status: 'setup_unconfirmed', message: `Resposta ambígua ao pedido de conclusão (HTTP ${r.status}): consulte o estado.` })
       const c = await reconcileLocked(s, op.id, h.client, adminId)
       return c.outcome === 'registered' ? c : { ok: false, outcome: 'unknown', stage: 'purchase_unconfirmed', purchaseSent: false, canRetry: false, message: `Resposta inconclusiva da Hostinger ao pedido de conclusão (HTTP ${r.status}). ${c.message} Nenhuma nova compra foi feita.` }
     }
@@ -596,7 +606,7 @@ export async function completeSetup(serviceId: string, confirmToken: string, adm
   } catch (e) {
     if (e instanceof FlowError) throw e
     return { ok: false, outcome: 'manual', purchaseSent: false, message: e instanceof RegistrarTimeout ? 'Sem resposta da Hostinger: consulte o estado antes de repetir.' : `Falha: ${clean((e as Error).message)}` }
-  } finally { await unlock(op.id) }
+  } finally { await unlock(op.id, lk) }
 }
 
 /** Domínio já registado na conta (ex.: encomenda antiga registada no hPanel): associa sem comprar. */
@@ -610,12 +620,12 @@ export async function applyNameservers(serviceId: string, adminId: string): Prom
   if ('error' in h) throw new FlowError(h.error, 409)
   const op = await getOperation(serviceId)
   if (op?.status !== 'succeeded') throw new FlowError('O domínio ainda não está registado: os nameservers aplicam-se depois do registo.', 409)
-  await lock(op.id)
+  const lk = await lock(op.id)
   try {
     const ok = await applyNameserversInternal(s, op.id, h.client, adminId)
     const [[o]] = await getPool().query('SELECT ns_message FROM registrar_operations WHERE id = ?', [op.id]) as any
     return { ok, outcome: ok ? 'applied' : 'failed', message: o?.ns_message ?? '' }
-  } finally { await unlock(op.id) }
+  } finally { await unlock(op.id, lk) }
 }
 
 /** Revisão manual concluída no hPanel: confirma que NÃO houve compra e liberta nova tentativa. */
@@ -627,7 +637,7 @@ export async function releaseAfterReview(serviceId: string, note: string, adminI
   const op = await getOperation(serviceId)
   const otherPending = op && op.provider !== 'hostinger' && ['submitted', 'unknown'].includes(op.status)
   if (!op || (op.status !== 'unknown' && !otherPending)) throw new FlowError('Só uma operação inconclusiva (ou pendente noutro fornecedor) pode ser libertada.', 409)
-  await lock(op.id)
+  const lk = await lock(op.id)
   try {
     // Última verificação: se entretanto aparecer na conta, não liberta
     const entry = (await h.client.portfolio()).find(d => (d.domain ?? '').toLowerCase() === s.domain)
@@ -635,23 +645,20 @@ export async function releaseAfterReview(serviceId: string, note: string, adminI
     await setOp(op.id, { status: 'failed', provider_status: 'released', message: `Libertado após revisão: ${clean(note)}` })
     await event(op.id, 'release', { outcome: 'released', message: note, actor: adminId })
     return { ok: true, outcome: 'released', message: 'Nova tentativa permitida.' }
-  } finally { await unlock(op.id) }
+  } finally { await unlock(op.id, lk) }
 }
 
 /** Delegação pública: os nameservers do domínio já respondem com os da encomenda? */
 export async function checkDns(serviceId: string): Promise<{ status: 'pending' | 'confirmed'; found: string[] }> {
   const s = await loadService(serviceId)
   const op = await getOperation(serviceId)
-  const { ns } = await nameserversFor(s)
-  let found: string[] = []
-  try {
-    const res = new Resolver({ timeout: 4000, tries: 1 })
-    found = (await res.resolveNs(s.domain)).map(x => x.toLowerCase().replace(/\.$/, ''))
-  } catch { found = [] }
-  const want = ns.map(x => x.toLowerCase())
-  const status = found.length > 0 && want.every(x => found.includes(x)) ? 'confirmed' : 'pending'
+  const { ns, useDefault } = await nameserversFor(s)
+  const { checkDns: probe, checkDelegation } = await import('@/lib/dns/probe')
+  // ViralizaHost: delegação + SOA autoritativo em ns1/ns2; externos: só a delegação escolhida
+  const r = useDefault ? await probe(s.domain, ns) : await checkDelegation(s.domain, ns)
+  const status = r.verdict === 'ok' ? 'confirmed' : 'pending'
   if (op) await getPool().query('UPDATE registrar_operations SET dns_status = ?, dns_checked_at = CURRENT_TIMESTAMP(6) WHERE id = ?', [status, op.id])
-  return { status, found }
+  return { status, found: r.delegation }
 }
 
 /** Resumo para a lista de encomendas (sem chamadas ao fornecedor). */

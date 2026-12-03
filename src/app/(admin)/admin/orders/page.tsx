@@ -277,7 +277,7 @@ function OrdersInner() {
                                   <ul className="pl-3 list-disc">{s.vps_op.events.map((e, k) => <li key={k} data-event={e.event}>{String(e.at).slice(0, 19).replace('T', ' ')} · {e.event}{e.detail ? ` — ${e.detail}` : ''}</li>)}</ul></details>
                               ) : null}
                               {s?.registrar_op?.status === 'succeeded' && s.registrar_op.ns_status === 'failed' && <span className="block text-xs text-red-700" data-testid="ns-failed">Nameservers por aplicar</span>}
-                              {s?.registrar_op?.status === 'succeeded' && s.registrar_op.dns_status !== 'confirmed' && <span className="block text-xs text-amber-800" data-testid="dns-pending">DNS pendente</span>}
+                              {s?.registrar_op?.status === 'succeeded' && s.registrar_op.dns_status !== 'confirmed' && <span className="block text-xs text-amber-800" data-testid="dns-pending">Domínio registado · DNS pendente</span>}
                             </td>
                             <td className="py-2 text-right whitespace-nowrap">
                               {s && s.service_type === 'vps' && o.payment_status === 'paid' && s.provisioning_status !== 'active' && (
