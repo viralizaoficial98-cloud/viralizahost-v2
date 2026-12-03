@@ -19,7 +19,7 @@ interface Preview {
   blockers: string[]; notes: string[]; confirmToken: string | null
 }
 interface FieldMsg { field: string; key: string; message: string; options?: { value: string; label: string }[] }
-interface Result { ok: boolean; message: string; stage?: string; purchaseSent?: boolean; canRetry?: boolean; reference?: string | null; fields?: FieldMsg[] }
+interface Result { ok: boolean; message: string; general?: boolean; generalMessage?: string; stage?: string; purchaseSent?: boolean; canRetry?: boolean; reference?: string | null; fields?: FieldMsg[] }
 const OWNER_FIELDS = ['first_name', 'last_name', 'company_name', 'email', 'phone', 'address', 'city', 'state', 'zip', 'country', 'tax_id']
 const money = (n: number, c: string) => `${n.toLocaleString('pt-PT', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${c}`
 const OP_STATUS: Record<string, string> = { pending: 'Por enviar', submitted: 'Pedido enviado', succeeded: 'Registado', failed: 'Recusado / por repetir', unknown: 'Inconclusivo — revisão manual' }
@@ -56,9 +56,10 @@ export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: str
       const r = await fetch('/api/admin/registrar/hostinger', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, serviceId, ...extra }) })
       const j = await r.json().catch(() => ({}))
       if (!r.ok) { const res: Result = { ok: false, message: j.error ?? `Falha (HTTP ${r.status}). Referência: ${p?.orderNumber ?? serviceId.slice(0, 8)}.`, reference: j.reference ?? null }; setResult(res); return res }
-      const res: Result = { ok: j.ok, message: j.message, stage: j.stage, purchaseSent: j.purchaseSent, canRetry: j.canRetry, reference: j.reference, fields: j.fields }
+      const res: Result = { ok: j.ok, message: j.message, general: j.general, generalMessage: j.generalMessage, stage: j.stage, purchaseSent: j.purchaseSent, canRetry: j.canRetry, reference: j.reference, fields: j.fields }
       setResult(res); setFields(Array.isArray(j.fields) ? j.fields : []); if (j.preview) setP(j.preview); setChanged(true)
       if (j.fields?.length) focusTick.current++
+      else if (j.general) setTimeout(() => (document.querySelector('[data-testid="hostinger-field-summary"]') as HTMLElement | null)?.focus(), 30)
       return res
     } catch { const res: Result = { ok: false, message: 'Falha de rede. Se tiver havido um pedido de compra, consulte o estado antes de repetir.' }; setResult(res); return res }
     finally { setBusy(null); setAccept(false) }
@@ -113,7 +114,7 @@ export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: str
                 </div>
               )}
 
-              {p.notes.map(n => <p key={n} className="p-3 rounded-xl bg-blue-50 text-blue-900 border border-blue-200">{n}</p>)}
+              {p.notes.filter(n => !((fields.length > 0 || result?.general) && /^Pendente de revisão/.test(n))).map(n => <p key={n} className="p-3 rounded-xl bg-blue-50 text-blue-900 border border-blue-200">{n}</p>)}
               {p.blockers.length > 0 && (
                 <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900" role="alert" data-testid="hostinger-blockers">
                   <p className="font-bold flex items-center gap-1"><AlertTriangle size={15} /> Revisão manual — nada será comprado</p>
@@ -122,16 +123,17 @@ export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: str
               )}
 
               {/* Resumo curto das rejeições da tentativa atual (nunca o corpo da API) */}
-              {fields.length > 0 && (
-                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-900" role="alert" data-testid="hostinger-field-summary">
+              {(fields.length > 0 || result?.general) && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-900" role="alert" tabIndex={-1} data-testid="hostinger-field-summary">
                   <p className="font-bold flex items-center gap-1"><AlertTriangle size={15} /> {result?.purchaseSent === false || !result ? 'Nenhum pedido de compra foi enviado.' : 'Dados do titular rejeitados.'}</p>
-                  <p className="text-sm mt-0.5">A Hostinger rejeitou {fields.length} {fields.length === 1 ? 'campo' : 'campos'} do titular. Corrija-os abaixo e valide novamente:{' '}
-                    {fields.filter(x => OWNER_FIELDS.includes(x.field)).map((x, i, a) => <span key={x.key}><button type="button" className="underline font-semibold" onClick={() => (document.querySelector(`[data-testid="owner-${x.field}"]`) as HTMLElement | null)?.focus()}>{(labels[x.field] ?? x.field)}</button>{i < a.length - 1 ? ', ' : ''}</span>)}.</p>
+                  {fields.length > 0 && <p className="text-sm mt-0.5">A Hostinger rejeitou {fields.length} {fields.length === 1 ? 'campo' : 'campos'} do titular. Corrija-os abaixo e valide novamente:{' '}
+                    {fields.filter(x => OWNER_FIELDS.includes(x.field)).map((x, i, a) => <span key={x.key}><button type="button" className="underline font-semibold" onClick={() => (document.querySelector(`[data-testid="owner-${x.field}"]`) as HTMLElement | null)?.focus()}>{(labels[x.field] ?? x.field)}</button>{i < a.length - 1 ? ', ' : ''}</span>)}.</p>}
+                  {result?.general && <p className="text-sm mt-1" data-testid="hostinger-general">{result.generalMessage}</p>}
                   {other.map(x => <p key={x.key} className="text-sm mt-1" data-testid="hostinger-other-error">{x.message}</p>)}
                 </div>
               )}
 
-              {(p.ownerMissing.length > 0 || owner || fields.length > 0 || p.operation?.providerStatus === 'whois_review') && (
+              {(p.ownerMissing.length > 0 || owner || fields.length > 0 || result?.general || p.operation?.providerStatus === 'whois_review') && (
                 <div className="p-3 rounded-xl border border-[#E2E8F0] space-y-2" data-testid="hostinger-owner-form">
                   <p className="font-bold">Corrigir dados do titular</p>
                   <div className="grid sm:grid-cols-2 gap-2">
@@ -161,7 +163,7 @@ export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: str
                 </div>
               )}
 
-              {result && !(result.fields && result.fields.length) && (
+              {result && !(result.fields && result.fields.length) && !result.general && (
                 <div className={`p-3 rounded-xl border ${result.ok ? 'bg-green-50 border-green-200 text-green-800' : result.stage === 'purchase_unconfirmed' ? 'bg-amber-50 border-amber-300 text-amber-900' : 'bg-red-50 border-red-200 text-red-800'}`} role="status" data-testid="hostinger-result" data-stage={result.stage ?? ''}>
                   {result.ok ? <CheckCircle2 size={15} className="inline mr-1" /> : <AlertTriangle size={15} className="inline mr-1" />}{result.message}
                   {result.stage === 'temporary' && <span className="block text-xs mt-1">Falha temporária antes da compra: {result.canRetry ? 'pode validar novamente.' : 'consulte o estado antes de repetir.'}</span>}

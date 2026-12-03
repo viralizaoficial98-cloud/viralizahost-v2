@@ -38,6 +38,12 @@ Foi isto que causou a janela com listas enormes: a resposta 422 traz, por campo,
 3. **Uma repetição guiada pela API (só do perfil, sem custo).** Se o 422 pedir um indicativo (chave tipo `phone_country_code`), o valor vem do país do titular, o número local fica sem indicativo e, quando há lista de opções, só se usa uma opção que a API aceite. Província e país só se corrigem por **igualdade** com uma opção da API (sem acentos nem maiúsculas); nunca por aproximação.
 4. **Sem inventar.** Código postal em falta, ou número de porta, nunca se preenchem com `0000` ou valores semelhantes: se a Hostinger exigir o campo, o pedido fica **«Pendente de revisão»** com a explicação. A morada pode ficar sem número de porta.
 
+### Rejeição «geral» (sem campo identificado)
+
+Se o 422 trouxer uma mensagem **da própria `whois_details`** (em vez de uma chave por campo), ou nenhum `errors`, não há campo a corrigir. A janela mostra *«Nenhum pedido de compra foi enviado. A Hostinger não aceitou o perfil do titular e não indicou qual dado precisa de correção. Referência: VH-ORD-…/xxxxxx.»*, **não conta como campo** e nunca mostra «_general». Só é atribuída a um campo se a mensagem citar **um único** campo conhecido (`whois_details.state`, «zip»…). Uma rejeição geral com opções enumeradas já foi tratada, por engano, como «Campo _general — Escolha um valor aceite»: era o fallback de `friendly()` sobre a chave `_general` que `parseIssues` cria para `errors.whois_details`.
+
+**Diagnóstico seguro** (evento `whois` da operação e `pm2 logs viralizahost | grep "whois rejeitado"`): `ref`, código HTTP, etapa (`criar_perfil_whois`), tentativa, se os campos foram ajustados, nomes das chaves rejeitadas (e nº de opções), **forma** da resposta (só chaves e tipos, ex.: `whois_details:array(1)`) e um resumo curto com e-mails e números longos mascarados e as listas omitidas. Nunca o corpo do pedido nem dados pessoais.
+
 ### Mensagens e estados na janela «Registar na Hostinger»
 
 - Cada rejeição aparece **junto do campo**, em português, com um resumo curto no topo; o foco vai para o primeiro campo com erro e só se mostram os erros da tentativa atual. As listas de valores nunca chegam ao painel nem aos registos (só um resumo técnico sanitizado). Campos de valores fixos curtos (≤ 40) viram uma lista de escolha.

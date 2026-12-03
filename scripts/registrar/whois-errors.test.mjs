@@ -4,7 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { loadTs } from './load-ts.mjs'
 
-const { parseIssues, parseAllowed, deriveFixes, friendly, fieldOf, sanitizedSummary } = await loadTs('src/lib/registrar/whois-errors.ts')
+const { parseIssues, parseAllowed, deriveFixes, friendly, fieldOf, sanitizedSummary, splitIssues, attributeGeneral, diagnosticLine, shapeOf } = await loadTs('src/lib/registrar/whois-errors.ts')
 const { splitPhone } = await loadTs('src/lib/registrar/phone.ts')
 
 const codes = ['244:Angola', '248:Seychelles', '249:Sudan', '351:Portugal', '1264:Anguilla'].map(x => { const [c, n] = x.split(':'); return `"${c}" - +${c} (${n})` })
@@ -62,4 +62,35 @@ test('correcções derivadas da API: indicativo, número local e província (sem
 })
 test('o resumo para registos não contém listas', () => {
   const s = sanitizedSummary(parseIssues({ 'whois_details.phone_country_code': [longList] })); assert.ok(s.length < 300 && !s.includes('Seychelles') && /opções/.test(s), s)
+})
+
+test('rejeição geral: nunca vira um campo «_general»', () => {
+  const ctx = { owner, sent: {}, adapted: false }
+  const gen = parseIssues({ whois_details: ['The whois details are invalid. Allowed profile types: "individual" - Individual, "organization" - Legal, "other" - Other.'] })
+  assert.equal(gen[0].key, '_general'); assert.equal(gen[0].allowedCount, 3)
+  assert.throws(() => friendly(gen[0], ctx), /não é um campo/)
+  const sp = splitIssues(gen, ctx)
+  assert.deepEqual(sp.fields, []); assert.match(sp.general, /^A Hostinger não aceitou o perfil do titular e não indicou qual dado precisa de correção\.$/)
+  for (const e of [undefined, null, {}]) assert.ok(splitIssues(parseIssues(e ?? {}), ctx).general, 'errors vazio também é geral')
+  // geral + campo específico: o campo continua junto do campo; a geral não conta como campo
+  const mix = splitIssues(parseIssues({ whois_details: ['The whois details are invalid.'], 'whois_details.zip': ['The zip field is required.'] }), ctx)
+  assert.equal(mix.fields.length, 1); assert.equal(mix.fields[0].field, 'zip'); assert.ok(mix.general)
+  assert.ok(!JSON.stringify(sp).includes('_general') && !JSON.stringify(mix).includes('_general'))
+})
+test('uma rejeição geral só é atribuída a um campo se citar UM só campo conhecido', () => {
+  const one = parseIssues({ whois_details: ['The whois_details.state must be one of: "LUA" - Luanda, "BGO" - Bengo, "BGU" - Benguela'] })[0]
+  assert.equal(attributeGeneral(one), 'state')
+  assert.equal(splitIssues([one], { owner, sent: {}, adapted: false }).fields[0].field, 'state')
+  const two = parseIssues({ whois_details: ['Check the state and the zip fields.'] })[0]
+  assert.equal(attributeGeneral(two), null)
+  assert.equal(attributeGeneral(parseIssues({ whois_details: ['The whois details are invalid. Allowed profile types: "a" - A, "b" - B, "c" - C'] })[0]), null)
+})
+test('diagnóstico seguro: HTTP, etapa e forma; sem e-mails, números longos nem listas', () => {
+  const errors = { whois_details: ['The phone +244923000001 of ana@exemplo.ao is invalid. Allowed: "individual" - Individual, "organization" - Legal, "other" - Other'] }
+  const issues = parseIssues(errors)
+  const d = diagnosticLine({ ref: 'VH-ORD-1/abc123', http: 422, stage: 'criar_perfil_whois', attempt: 2, adapted: true, errors, issues })
+  assert.match(d, /ref=VH-ORD-1\/abc123 http=422 etapa=criar_perfil_whois tentativa=2 \(campos ajustados\)/)
+  assert.match(d, /forma=whois_details:array\(1\)/); assert.match(d, /chaves=\(geral\)\(3 opções\)/)
+  assert.ok(!/ana@exemplo|923000001|Individual|Legal/.test(d), d)
+  assert.equal(shapeOf(null), 'sem errors'); assert.match(shapeOf({ a: { b: ['x'] } }), /a\.b:array\(1\)/)
 })

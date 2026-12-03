@@ -163,6 +163,32 @@ const st = async () => { const s = await raw(); return { purchaseCalls: s.purcha
     ok((await hst('validate', 'nao-existe')).status >= 400, 'serviço inexistente → erro controlado')
     ok((await new S().req('/api/admin/registrar/hostinger', { method: 'POST', body: { action: 'validate', serviceId: svc1.id } })).status === 401, 'só administradores (anónimo → 401)')
 
+    // ── 5b. Rejeição geral (a Hostinger não indicou o campo): o caso de produção «Campo _general» ──
+    console.log('\n5b. Rejeição geral sem campo identificado → mensagem própria com referência (nunca «_general»)')
+    await mode('general'); await setOwner('cliente1@ensaio.test', { ...AO1, name: `Geral${U} Silva` })
+    const og = await order(c1, 'geral'); const g0 = await st()
+    r = await hst('validate', og.svc.id)
+    ok(r.json.ok === false && r.json.general === true && (r.json.fields ?? []).length === 0 && r.json.stage === 'validation_rejected' && r.json.purchaseSent === false, 'rejeição geral: 0 campos, validação rejeitada, nenhuma compra enviada')
+    const gm = /^Nenhum pedido de compra foi enviado\. A Hostinger não aceitou o perfil do titular e não indicou qual dado precisa de correção\. Referência: (VH-ORD-\d+-\d+\/[0-9a-f]{6})\.$/.exec(r.json.message ?? '')
+    ok(!!gm, `mensagem: «${r.json.message}»`)
+    const refG = gm?.[1]
+    ok(r.json.reference === refG && /Referência: /.test(r.json.generalMessage ?? ''), 'a referência (encomenda/incidente) segue na resposta')
+    ok(!JSON.stringify(r.json).includes('_general') && !/Individual person|Legal entity/.test(JSON.stringify(r.json)), 'a resposta não contém «_general» nem a lista de opções')
+    ok((await st()).purchaseCalls === g0.purchaseCalls, 'zero chamadas de compra')
+    const evG = await one("SELECT message, outcome, http_status FROM registrar_operation_events WHERE operation_id = (SELECT id FROM registrar_operations WHERE service_id = ?) AND kind = 'whois' ORDER BY created_at DESC LIMIT 1", [og.svc.id])
+    ok(evG.outcome === 'rejected_general' && Number(evG.http_status) === 422 && evG.message.includes(`ref=${refG}`) && /http=422 etapa=criar_perfil_whois tentativa=1/.test(evG.message) && /forma=whois_details:array\(1\)/.test(evG.message) && /chaves=\(geral\)\(3 opções\)/.test(evG.message), `diagnóstico seguro registado: «${evG.message.slice(0, 200)}»`)
+    ok(!/Individual person|Legal entity|ana|@/.test(evG.message.replace('cliente1@ensaio.test', '')), 'o diagnóstico não inclui valores pessoais nem a lista de opções')
+    ok(/Referência: /.test((await one('SELECT message FROM registrar_operations WHERE service_id = ?', [og.svc.id])).message), 'o pedido fica «Pendente de revisão» com a referência')
+    r = await hst('purchase', og.svc.id, { confirmToken: (await pv(og.svc.id)).confirmToken ?? 'x' })
+    ok(r.json.ok === false && r.json.general === true && (await st()).purchaseCalls === g0.purchaseCalls, 'tentar comprar com a rejeição geral: continua sem compra')
+    await mode('generalmixed'); r = await hst('validate', og.svc.id)
+    ok(r.json.general === true && r.json.fields.length === 1 && r.json.fields[0].field === 'zip' && /rejeitou 1 campo/.test(r.json.message) && !/_general/.test(JSON.stringify(r.json)), 'geral + campo específico: o código postal continua junto do campo; a rejeição geral não conta como campo')
+    await mode('empty'); r = await hst('validate', og.svc.id)
+    ok(r.json.general === true && (r.json.fields ?? []).length === 0, 'resposta 422 sem `errors` também é tratada como geral')
+    const evE = await one("SELECT message FROM registrar_operation_events WHERE operation_id = (SELECT id FROM registrar_operations WHERE service_id = ?) AND kind = 'whois' ORDER BY created_at DESC LIMIT 1", [og.svc.id])
+    ok(/forma=sem errors/.test(evE.message), 'o diagnóstico indica que a Hostinger não enviou `errors`')
+    ok((await st()).purchaseCalls === g0.purchaseCalls, 'zero compras em todas as rejeições gerais')
+
     // ── 6. Interface ──
     console.log('\n6. Interface: erros por campo, foco, dados preservados (desktop e iPhone)')
     for (const [name, opts] of [['desktop', DESKTOP], ['iphone', IPHONE]]) {
@@ -201,6 +227,36 @@ const st = async () => { const s = await raw(); return { purchaseCalls: s.purcha
       ok((await st()).purchases[o.domain] === 1 && up.next === 'purchase', `${name}: registo concluído com uma única compra simulada (${o.domain})`)
       if (name === 'desktop') await pg.screenshot({ path: `${OUT}/desktop-03-registo-concluido.png` })
       ok(pg.errors.length === 0, `${name}: sem erros de página`, pg.errors.join('|'))
+      await ctx.close()
+    }
+
+    // ── 7. Interface: rejeição geral ──
+    console.log('\n7. Interface: rejeição geral (desktop e iPhone)')
+    for (const [name, opts] of [['desktop', DESKTOP], ['iphone', IPHONE]]) {
+      await mode('general'); await setOwner('cliente1@ensaio.test', { ...AO1, name: `Gui${name}${U} Silva` })
+      const o = await order(c1, `gui${name}`); const u0 = (await st()).purchaseCalls
+      const ctx = await b.newContext({ ...opts }); await ctx.request.post(BASE + '/api/auth/login', { data: { email: 'admin@ensaio.test', password: 'Admin#Teste2026' } })
+      const pg = await ctx.newPage(); pg.errors = []; pg.on('pageerror', e => pg.errors.push(e.message))
+      await pg.goto(`${BASE}/admin/orders?filtro=todas&encomenda=${o.o.order_number}`, { waitUntil: 'networkidle' })
+      await pg.locator(`[id="order-${o.o.order_number}"]`).getByTestId('hostinger-open').click()
+      const dlg = pg.getByTestId('hostinger-dialog'); await dlg.getByTestId('hostinger-summary').waitFor()
+      await dlg.getByTestId('hostinger-validate').click()
+      await dlg.getByTestId('hostinger-general').waitFor({ timeout: 20000 })
+      const sum = await dlg.getByTestId('hostinger-field-summary').innerText()
+      ok(/Nenhum pedido de compra foi enviado\./.test(sum) && /A Hostinger não aceitou o perfil do titular e não indicou qual dado precisa de correção\. Referência: VH-ORD-\d+-\d+\/[0-9a-f]{6}\./.test(sum), `${name}: «Nenhum pedido… A Hostinger não aceitou o perfil do titular… Referência: …»`)
+      if (name === 'desktop') { await dlg.getByTestId('hostinger-field-summary').scrollIntoViewIfNeeded(); await pg.screenshot({ path: `${OUT}/desktop-04-rejeicao-geral.png` }) }
+      ok(!/_general|campos? do titular\. Corrija/.test(await dlg.innerText()) && !/campo\(s\)|rejeitou \d+ campo/.test(sum), `${name}: não aparece «_general» e a rejeição geral não é contada como campo`)
+      ok(await dlg.locator('[data-testid^=owner-err-]').count() === 0, `${name}: nenhum erro atribuído a um campo`)
+      // dados preenchidos preservados
+      await dlg.getByTestId('owner-city').fill('Luanda Central'); await dlg.getByTestId('owner-address').fill('Rua Rainha Ginga, Maianga')
+      await mode('generalmixed'); await dlg.getByTestId('owner-validate').click()
+      await dlg.getByTestId('owner-err-zip').waitFor({ timeout: 20000 })
+      ok((await dlg.getByTestId('owner-city').inputValue()) === 'Luanda Central' && (await dlg.getByTestId('owner-address').inputValue()) === 'Rua Rainha Ginga, Maianga', `${name}: os dados preenchidos foram preservados`)
+      ok(/entre 2 e 10 caracteres alfanuméricos/.test(await dlg.getByTestId('owner-err-zip').innerText()) && /rejeitou 1 campo/.test(await dlg.getByTestId('hostinger-field-summary').innerText()) && await dlg.getByTestId('hostinger-general').count() === 1, `${name}: o erro específico continua junto do campo (1 campo) e a rejeição geral aparece à parte`)
+      if (name === 'desktop') await pg.screenshot({ path: `${OUT}/desktop-05-rejeicao-geral-e-campo.png` })
+      ok((await st()).purchaseCalls === u0, `${name}: zero chamadas de compra`)
+      ok(pg.errors.length === 0, `${name}: sem erros de página`, pg.errors.join('|'))
+      if (name === 'iphone') ok(await pg.evaluate(() => document.documentElement.scrollWidth - innerWidth) <= 1, 'iphone: sem deslocamento horizontal')
       await ctx.close()
     }
   } catch (e) {
