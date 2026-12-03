@@ -452,6 +452,14 @@ http.createServer(async (req, res) => {
     const b = await body(req); const w = b.whois_details ?? {}
     if (whoisMode === 'temp') return send(res, 503, { message: 'Service temporarily unavailable.' })
     const errors = {}
+    // Rejeições GERAIS (sem campo): errors.whois_details é uma mensagem (com opções enumeradas) em vez de chaves por campo — o caso de produção que
+    // produzia «Campo _general». general: só geral; generalmixed: geral + zip; empty: 422 sem `errors`.
+    if (whoisMode === 'general' || whoisMode === 'generalmixed') {
+      const e = { whois_details: ['The whois details are invalid for this profile. Allowed profile types: "individual" - Individual person, "organization" - Legal entity, "other" - Other.'] }
+      if (whoisMode === 'generalmixed') e['whois_details.zip'] = ['The whois_details.zip must be between 2 and 10 characters and contain only letters and numbers.']
+      return send(res, 422, { message: 'The given data was invalid.', errors: e, correlation_id: 'ensaio-geral' })
+    }
+    if (whoisMode === 'empty') return send(res, 422, { message: 'The given data was invalid.' })
     if (whoisMode === 'capture') {
       // mesmo formato da captura: cada chave com a restrição e TODAS as opções («"248" - +248 (Seychelles)», …)
       errors['whois_details.country'] = [`The whois_details.country must be one of: ${COUNTRY_LIST}.`]

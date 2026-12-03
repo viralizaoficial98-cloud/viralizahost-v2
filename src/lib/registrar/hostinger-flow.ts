@@ -6,7 +6,7 @@ import { getDefaultNameservers } from '@/lib/commerce/nameserver-settings'
 import { RegistrarTimeout } from './types'
 import { hostingerForDomain, registrarDomain } from './settings'
 import { selectDomainPrice } from './hostinger-catalog'
-import { deriveFixes, friendly, parseIssues, sanitizedSummary, type FieldMessage } from './whois-errors'
+import { deriveFixes, diagnosticLine, parseIssues, sanitizedSummary, splitIssues, type FieldMessage } from './whois-errors'
 import { HostingerError, hostingerAdapter, type DomainDetails, type HostingerClient, type PortfolioDomain } from './hostinger'
 
 // Registo na Hostinger a partir de uma encomenda PAGA, sempre com autorização explícita de um
@@ -145,7 +145,7 @@ const VERIFY_MSG: Record<string, string> = {
 const normName = (x: unknown) => String(x ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '')
 export type WhoisOutcome =
   | { id: number; reused: boolean }
-  | { rejected: true; fields: FieldMessage[]; summary: string }
+  | { rejected: true; fields: FieldMessage[]; general: string | null; summary: string; diag: Omit<Parameters<typeof diagnosticLine>[0], 'ref'> }
   | { temporary: true; message: string }
 
 /** Detalhes enviados (chaves de morada, código postal, país, província, telefone). O telefone segue como foi guardado; se a Hostinger pedir o
@@ -171,8 +171,9 @@ async function ensureWhois(client: HostingerClient, profileId: string, ext: stri
     const hit = existing.find(w => (w.tld ?? tld).replace(/^\./, '').toLowerCase() === tld.toLowerCase() && String(w.country ?? '').toUpperCase() === o.country && (w.entity_type ?? entity) === entity
       && normName((w.whois_details as any)?.email) === normName(o.email) && normName((w.whois_details as any)?.first_name) === normName(o.first_name) && normName((w.whois_details as any)?.last_name) === normName(o.last_name))
     if (hit?.id) { await remember(Number(hit.id)); if (opId) await event(opId, 'whois', { outcome: 'reused', message: `perfil WHOIS existente ${hit.id} reutilizado`, actor }); return { id: Number(hit.id), reused: true } }
-    let sent = { ...details }, adapted = false, issues
+    let sent = { ...details }, adapted = false, issues, lastErrors: unknown = null, attemptsMade = 0
     for (let attempt = 0; attempt < 2; attempt++) {
+      attemptsMade = attempt + 1
       try {
         const w = await client.createWhois({ tld, country: o.country, entity_type: entity, whois_details: sent })
         if (!w?.id) return { temporary: true, message: 'A Hostinger não devolveu o identificador do perfil de contacto. Pode validar novamente.' }
@@ -181,16 +182,15 @@ async function ensureWhois(client: HostingerClient, profileId: string, ext: stri
         return { id: Number(w.id), reused: false }
       } catch (e) {
         if (!(e instanceof HostingerError && e.status === 422)) throw e
-        issues = parseIssues(e.errors ?? {})
+        lastErrors = e.errors ?? null
+        issues = parseIssues(lastErrors ?? {})
         const fix = attempt === 0 ? deriveFixes(issues, sent, o) : { patch: {}, notes: [] }
         if (attempt === 0 && Object.keys(fix.patch).length) { sent = { ...sent, ...fix.patch }; adapted = true; continue }
         break
       }
     }
-    const fields = (issues ?? []).map(i => friendly(i, { owner: o, sent, adapted }))
-    const summary = sanitizedSummary(issues ?? [])
-    if (opId) await event(opId, 'whois', { http: 422, outcome: 'needs_correction', message: summary || 'dados do titular rejeitados', actor })
-    return { rejected: true, fields: fields.length ? fields : [{ field: '_other', key: '_general', message: 'A Hostinger recusou os dados do titular. Envie os dados para revisão.' }], summary }
+    const { fields, general } = splitIssues(issues ?? [], { owner: o, sent, adapted })
+    return { rejected: true, fields, general, summary: sanitizedSummary(issues ?? []), diag: { http: 422, stage: 'criar_perfil_whois', attempt: attemptsMade, adapted, errors: lastErrors, issues: issues ?? [] } }
   } catch (e) {
     if (e instanceof RegistrarTimeout) return { temporary: true, message: 'A Hostinger não respondeu a tempo ao validar os dados do titular. Pode validar novamente.' }
     if (e instanceof HostingerError && (e.status === 0 || e.status >= 500 || e.status === 429)) return { temporary: true, message: `A Hostinger está indisponível neste momento (${e.status === 0 ? 'sem ligação' : `HTTP ${e.status}`}). Pode validar novamente dentro de instantes.` }
@@ -252,7 +252,7 @@ export async function preview(serviceId: string): Promise<Preview> {
   if (op && (['submitted', 'unknown'].includes(op.status))) {
     return done({ ...base, next: 'reconcile', notes: [op.provider_status === 'payment_pending' ? 'Pagamento à Hostinger em processamento (HTTP 202). Consulte o estado: nenhuma nova compra é feita.' : 'Já existe um pedido enviado à Hostinger. Consulte o estado antes de qualquer nova tentativa.'] })
   }
-  if (op?.provider_status === 'whois_review' && ['pending', 'failed'].includes(op.status)) base.notes.push(`${op.message ?? 'Pendente de revisão: a Hostinger rejeitou dados do titular.'} Nenhum pedido de compra foi enviado: corrija os campos e valide novamente.`)
+  if (op?.provider_status === 'whois_review' && ['pending', 'failed'].includes(op.status)) base.notes.push(`${op.message ?? 'Pendente de revisão: a Hostinger rejeitou dados do titular.'} Nenhum pedido de compra foi enviado: ${/não indicou qual dado/.test(op.message ?? '') ? 'verifique os dados do titular e valide novamente.' : 'corrija os campos e valide novamente.'}`)
   try {
     // O domínio já está na conta Hostinger? (encomendas antigas, compra feita no hPanel, 202 concluído)
     const details = await c.domain(s.domain)
@@ -297,6 +297,8 @@ export interface ActionResult {
   fields?: FieldMessage[]; summary?: string; stage?: ResultStage
   /** Houve um pedido de compra enviado à Hostinger? (false = nenhum pedido de compra foi enviado) */
   purchaseSent?: boolean; canRetry?: boolean; reference?: string | null
+  /** Rejeição geral (a Hostinger não indicou o campo): mensagem própria, não é um campo. */
+  general?: boolean; generalMessage?: string
 }
 const NO_PURCHASE = 'Nenhum pedido de compra foi enviado.'
 const UNCONFIRMED = 'Resultado por confirmar. Consulte o estado na Hostinger antes de repetir.'
@@ -329,12 +331,22 @@ async function applyNameserversInternal(s: any, opId: string, client: HostingerC
   return false
 }
 
-/** Rejeição dos dados do titular antes da compra: fica «Pendente de revisão» (sem comprar, sem inventar valores). */
-async function whoisRejected(opId: string, w: { fields: FieldMessage[]; summary: string }, p: Preview | undefined): Promise<ActionResult> {
+/** Rejeição dos dados do titular antes da compra: fica «Pendente de revisão» (sem comprar, sem inventar valores).
+ *  Campos identificados pela API → avisos junto deles. Rejeição geral → mensagem própria com referência (nunca «_general» nem contada como campo). */
+async function whoisRejected(opId: string, orderNumber: string, w: Extract<WhoisOutcome, { rejected: true }>, p: Preview | undefined, actor: string | null): Promise<ActionResult> {
+  const ref = `${orderNumber}/${randomUUID().slice(0, 6)}`
+  const diag = diagnosticLine({ ref, ...w.diag })
+  // Diagnóstico seguro: código HTTP, etapa, forma da resposta e chaves rejeitadas; nada de dados pessoais, listas nem do corpo do pedido
+  await event(opId, 'whois', { http: w.diag.http, outcome: w.fields.length ? 'needs_correction' : 'rejected_general', message: diag, actor })
+  console.warn('[registrar/hostinger] whois rejeitado', diag)
   const names = [...new Set(w.fields.map(f => f.message.split(' — ')[0]))].slice(0, 6).join(', ')
-  await getPool().query("UPDATE registrar_operations SET provider_status = 'whois_review', message = ? WHERE id = ? AND status IN ('pending','failed')", [clean(`Pendente de revisão: a Hostinger rejeitou ${names}.`), opId]).catch(() => {})
-  return { ok: false, outcome: 'needs_correction', stage: 'validation_rejected', purchaseSent: false, canRetry: true, fields: w.fields, summary: w.summary, preview: p,
-    message: `${NO_PURCHASE} A Hostinger rejeitou ${w.fields.length} campo(s) do titular: corrija-os e valide novamente.` }
+  const review = w.fields.length ? `a Hostinger rejeitou ${names}` : 'a Hostinger não aceitou o perfil do titular e não indicou qual dado precisa de correção'
+  await getPool().query("UPDATE registrar_operations SET provider_status = 'whois_review', message = ? WHERE id = ? AND status IN ('pending','failed')", [clean(`Pendente de revisão: ${review}. Referência: ${ref}.`), opId]).catch(() => {})
+  const generalText = w.general ? `${w.general} Referência: ${ref}.` : null
+  const head = w.fields.length ? `A Hostinger rejeitou ${w.fields.length} campo(s) do titular: corrija-os e valide novamente.` : (generalText ?? '')
+  return { ok: false, outcome: 'needs_correction', stage: 'validation_rejected', purchaseSent: false, canRetry: true, fields: w.fields, preview: p, reference: ref,
+    general: !!w.general, generalMessage: generalText ?? undefined,
+    message: `${NO_PURCHASE} ${head}${w.fields.length && generalText ? ` ${generalText}` : ''}`.trim() }
 }
 async function clearWhoisReview(opId: string) {
   await getPool().query("UPDATE registrar_operations SET provider_status = NULL, message = NULL WHERE id = ? AND provider_status = 'whois_review'", [opId]).catch(() => {})
@@ -357,7 +369,7 @@ export async function validateOwner(serviceId: string, adminId: string): Promise
   await lock(op.id)
   try {
     const w = await ensureWhois(h.client, s.profile_id, h.extension, owner, adminId, op.id)
-    if ('rejected' in w) return await whoisRejected(op.id, w, undefined)
+    if ('rejected' in w) return await whoisRejected(op.id, s.order_number, w, undefined, adminId)
     if ('temporary' in w) return { ok: false, outcome: 'temporary', stage: 'temporary', purchaseSent: false, canRetry: true, message: `${w.message} ${NO_PURCHASE}` }
     await clearWhoisReview(op.id)
     return { ok: true, outcome: 'validated', stage: 'ok', purchaseSent: false, message: `Dados do titular aceites pela Hostinger${w.reused ? ' (perfil existente reutilizado)' : ''}. ${NO_PURCHASE}` }
@@ -376,7 +388,7 @@ export async function purchase(serviceId: string, confirmToken: string, adminId:
     if (p.next !== 'purchase') return { ok: false, outcome: p.next, message: p.blockers[0] ?? p.notes[0] ?? 'Compra não permitida neste estado.', preview: p }
     if (!confirmToken || confirmToken !== p.confirmToken) return { ok: false, outcome: 'changed', message: 'Os dados mudaram desde a pré-visualização (custo, titular, nameservers ou método de pagamento). Reveja antes de confirmar.', preview: p }
     const w = await ensureWhois(h.client, s.profile_id, h.extension, p.owner, adminId, op.id)
-    if ('rejected' in w) return await whoisRejected(op.id, w, p)
+    if ('rejected' in w) return await whoisRejected(op.id, s.order_number, w, p, adminId)
     if ('temporary' in w) return { ok: false, outcome: 'temporary', stage: 'temporary', purchaseSent: false, canRetry: true, message: `${w.message} ${NO_PURCHASE}`, preview: p }
     await clearWhoisReview(op.id)
     // Passa a «submitted» de forma atómica: só um pedido de compra por item, para sempre
@@ -488,7 +500,7 @@ export async function completeSetup(serviceId: string, adminId: string): Promise
     const miss = ownerMissing(owner)
     if (miss.length) return { ok: false, outcome: 'needs_correction', message: `Faltam dados do titular: ${miss.map(f => OWNER_LABEL[f]).join(', ')}.` }
     const w = await ensureWhois(h.client, s.profile_id, h.extension, owner, adminId, op.id)
-    if ('rejected' in w) return await whoisRejected(op.id, w, undefined)
+    if ('rejected' in w) return await whoisRejected(op.id, s.order_number, w, undefined, adminId)
     if ('temporary' in w) return { ok: false, outcome: 'temporary', stage: 'temporary', purchaseSent: false, canRetry: true, message: `${w.message} Nada foi pedido à Hostinger.` }
     const contacts = { owner_id: w.id, admin_id: w.id, billing_id: w.id, tech_id: w.id }
     await getPool().query("UPDATE registrar_operations SET status = 'submitted', authorized_by = ?, authorized_at = CURRENT_TIMESTAMP(6) WHERE id = ?", [adminId, op.id])
