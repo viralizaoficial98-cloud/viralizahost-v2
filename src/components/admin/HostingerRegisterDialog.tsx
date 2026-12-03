@@ -1,5 +1,5 @@
 'use client'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Loader2, RefreshCw, ShieldAlert, X } from 'lucide-react'
 
 // «Registar na Hostinger»: pré-visualização (só leituras) e acções explícitas do administrador.
@@ -18,17 +18,22 @@ interface Preview {
   next: 'purchase' | 'setup' | 'reconcile' | 'link' | 'blocked' | 'done'
   blockers: string[]; notes: string[]; confirmToken: string | null
 }
+interface FieldMsg { field: string; key: string; message: string; options?: { value: string; label: string }[] }
+interface Result { ok: boolean; message: string; stage?: string; purchaseSent?: boolean; canRetry?: boolean; reference?: string | null; fields?: FieldMsg[] }
 const OWNER_FIELDS = ['first_name', 'last_name', 'company_name', 'email', 'phone', 'address', 'city', 'state', 'zip', 'country', 'tax_id']
 const money = (n: number, c: string) => `${n.toLocaleString('pt-PT', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${c}`
 const OP_STATUS: Record<string, string> = { pending: 'Por enviar', submitted: 'Pedido enviado', succeeded: 'Registado', failed: 'Recusado / por repetir', unknown: 'Inconclusivo — revisão manual' }
-const PROVIDER_STATUS: Record<string, string> = { payment_pending: 'Pagamento ao fornecedor pendente (HTTP 202)', awaiting_setup: 'Pago — a aguardar configuração', setup_requested: 'Conclusão pedida', registered: 'Registado', requested: 'Compra pedida', no_response: 'Sem resposta (timeout)', released: 'Libertado após revisão' }
+const PROVIDER_STATUS: Record<string, string> = { whois_review: 'Pendente de revisão (dados do titular)', payment_pending: 'Pagamento ao fornecedor pendente (HTTP 202)', awaiting_setup: 'Pago — a aguardar configuração', setup_requested: 'Conclusão pedida', registered: 'Registado', requested: 'Compra pedida', no_response: 'Sem resposta (timeout)', released: 'Libertado após revisão' }
 
 export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: string; onClose: (changed: boolean) => void }) {
   const [p, setP] = useState<Preview | null>(null)
   const [labels, setLabels] = useState<Record<string, string>>({})
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
-  const [result, setResult] = useState<{ ok: boolean; message: string; errors?: Record<string, unknown> } | null>(null)
+  const [result, setResult] = useState<Result | null>(null)
+  // Rejeições da tentativa ATUAL (limpas a cada nova tentativa): mensagem junto de cada campo + resumo no topo
+  const [fields, setFields] = useState<FieldMsg[]>([])
+  const focusTick = useRef(0)
   const [accept, setAccept] = useState(false)
   const [owner, setOwner] = useState<Owner | null>(null)
   const [changed, setChanged] = useState(false)
@@ -45,15 +50,30 @@ export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: str
   // eslint-disable-next-line react-hooks/set-state-in-effect -- carregamento inicial
   useEffect(() => { load() }, [load])
 
-  async function act(action: string, extra: Record<string, unknown> = {}) {
-    setBusy(action); setResult(null)
+  async function act(action: string, extra: Record<string, unknown> = {}): Promise<Result | null> {
+    setBusy(action); setResult(null); setFields([])
     try {
       const r = await fetch('/api/admin/registrar/hostinger', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, serviceId, ...extra }) })
-      const j = await r.json()
-      if (!r.ok) setResult({ ok: false, message: j.error ?? `HTTP ${r.status}` })
-      else { setResult({ ok: j.ok, message: j.message, errors: j.errors }); if (j.preview) setP(j.preview); setChanged(true) }
-    } catch { setResult({ ok: false, message: 'Falha de rede: nenhuma compra foi repetida. Consulte o estado.' }) }
+      const j = await r.json().catch(() => ({}))
+      if (!r.ok) { const res: Result = { ok: false, message: j.error ?? `Falha (HTTP ${r.status}). Referência: ${p?.orderNumber ?? serviceId.slice(0, 8)}.`, reference: j.reference ?? null }; setResult(res); return res }
+      const res: Result = { ok: j.ok, message: j.message, stage: j.stage, purchaseSent: j.purchaseSent, canRetry: j.canRetry, reference: j.reference, fields: j.fields }
+      setResult(res); setFields(Array.isArray(j.fields) ? j.fields : []); if (j.preview) setP(j.preview); setChanged(true)
+      if (j.fields?.length) focusTick.current++
+      return res
+    } catch { const res: Result = { ok: false, message: 'Falha de rede. Se tiver havido um pedido de compra, consulte o estado antes de repetir.' }; setResult(res); return res }
     finally { setBusy(null); setAccept(false) }
+  }
+  // Foco no primeiro campo com erro (na ordem do formulário), depois de cada validação com rejeições
+  useEffect(() => {
+    if (!fields.length) return
+    const first = OWNER_FIELDS.find(f => fields.some(x => x.field === f))
+    if (first) setTimeout(() => (document.querySelector(`[data-testid="owner-${first}"]`) as HTMLElement | null)?.focus(), 30)
+  }, [fields])
+  const errOf = (f: string) => fields.find(x => x.field === f)
+  const other = fields.filter(x => !OWNER_FIELDS.includes(x.field))
+  const saveAndValidate = async () => {
+    if (owner) { const sv = await act('owner', { owner }); if (!sv?.ok) return; setOwner(null) }
+    await act('validate'); await load()
   }
 
   const op = p?.operation
@@ -86,7 +106,7 @@ export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: str
                 <div className="p-3 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] space-y-1" data-testid="hostinger-operation">
                   <p><strong>Estado:</strong> {OP_STATUS[op.status] ?? op.status}{op.providerStatus && op.providerStatus !== 'registered' ? ` · ${PROVIDER_STATUS[op.providerStatus] ?? op.providerStatus}` : ''}</p>
                   {op.providerOrderId && <p className="text-xs">Encomenda Hostinger: {op.providerOrderId}</p>}
-                  {op.message && <p className="text-xs text-[#555]">{op.message}</p>}
+                  {op.message && op.providerStatus !== 'whois_review' && <p className="text-xs text-[#555]">{op.message}</p>}
                   {op.nsStatus && <p className={`text-xs ${op.nsStatus === 'failed' ? 'text-red-700' : 'text-[#555]'}`} data-testid="hostinger-ns-status">Nameservers: {op.nsStatus === 'applied' ? 'aplicados' : op.nsStatus === 'failed' ? 'falha ao aplicar' : 'por aplicar'}{op.nsMessage ? ` — ${op.nsMessage}` : ''}</p>}
                   {op.status === 'succeeded' && <p className={`text-xs font-bold ${op.dnsStatus === 'confirmed' ? 'text-green-700' : 'text-amber-800'}`} data-testid="hostinger-dns-status">{op.dnsStatus === 'confirmed' ? 'DNS confirmado' : 'DNS pendente'}</p>}
                   <p className="text-[11px] text-[#888]">{op.attempts} pedido(s) de compra{op.authorizedAt ? ` · autorizado em ${op.authorizedAt.slice(0, 16)}` : ''}</p>
@@ -101,25 +121,50 @@ export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: str
                 </div>
               )}
 
-              {(p.ownerMissing.length > 0 || owner) && (
-                <div className="p-3 rounded-xl border border-[#E2E8F0] space-y-2" data-testid="hostinger-owner-form">
-                  <p className="font-bold">Corrigir dados do titular</p>
-                  <div className="grid sm:grid-cols-2 gap-2">
-                    {OWNER_FIELDS.map(f => (
-                      <label key={f} className="text-xs text-[#555]">{labels[f] ?? f}{p.ownerMissing.includes(f) ? ' *' : ''}
-                        <input className={`w-full mt-0.5 rounded-lg border px-2 py-1.5 text-sm ${p.ownerMissing.includes(f) ? 'border-amber-400' : 'border-[#E2E8F0]'}`} name={f}
-                          value={(owner ?? p.owner)[f] ?? ''} onChange={e => setOwner({ ...(owner ?? p.owner), [f]: e.target.value })} data-testid={`owner-${f}`} />
-                      </label>
-                    ))}
-                  </div>
-                  <button disabled={!!busy || !owner} className={`${btn} bg-[#0B0B0D] text-white`} onClick={async () => { await act('owner', { owner }); setOwner(null); await load() }} data-testid="owner-save">Guardar dados do titular</button>
+              {/* Resumo curto das rejeições da tentativa atual (nunca o corpo da API) */}
+              {fields.length > 0 && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-900" role="alert" data-testid="hostinger-field-summary">
+                  <p className="font-bold flex items-center gap-1"><AlertTriangle size={15} /> {result?.purchaseSent === false || !result ? 'Nenhum pedido de compra foi enviado.' : 'Dados do titular rejeitados.'}</p>
+                  <p className="text-sm mt-0.5">A Hostinger rejeitou {fields.length} {fields.length === 1 ? 'campo' : 'campos'} do titular. Corrija-os abaixo e valide novamente:{' '}
+                    {fields.filter(x => OWNER_FIELDS.includes(x.field)).map((x, i, a) => <span key={x.key}><button type="button" className="underline font-semibold" onClick={() => (document.querySelector(`[data-testid="owner-${x.field}"]`) as HTMLElement | null)?.focus()}>{(labels[x.field] ?? x.field)}</button>{i < a.length - 1 ? ', ' : ''}</span>)}.</p>
+                  {other.map(x => <p key={x.key} className="text-sm mt-1" data-testid="hostinger-other-error">{x.message}</p>)}
                 </div>
               )}
 
-              {result && (
-                <div className={`p-3 rounded-xl border ${result.ok ? 'bg-green-50 border-green-200 text-green-800' : 'bg-red-50 border-red-200 text-red-800'}`} role="status" data-testid="hostinger-result">
+              {(p.ownerMissing.length > 0 || owner || fields.length > 0 || p.operation?.providerStatus === 'whois_review') && (
+                <div className="p-3 rounded-xl border border-[#E2E8F0] space-y-2" data-testid="hostinger-owner-form">
+                  <p className="font-bold">Corrigir dados do titular</p>
+                  <div className="grid sm:grid-cols-2 gap-2">
+                    {OWNER_FIELDS.map(f => {
+                      const e = errOf(f), value = (owner ?? p.owner)[f] ?? '', missing = p.ownerMissing.includes(f)
+                      const cls = `w-full mt-0.5 rounded-lg border px-2 py-1.5 text-sm ${e ? 'border-red-500 bg-red-50/40' : missing ? 'border-amber-400' : 'border-[#E2E8F0]'}`
+                      const set = (v: string) => setOwner({ ...(owner ?? p.owner), [f]: v })
+                      return (
+                        <label key={f} className="text-xs text-[#555]">{labels[f] ?? f}{missing ? ' *' : ''}
+                          {e?.options && e.options.length ? (
+                            <select className={cls} name={f} value={e.options.some(o => o.value === value) ? value : ''} onChange={ev => set(ev.target.value)} aria-invalid="true" aria-describedby={`err-${f}`} data-testid={`owner-${f}`}>
+                              <option value="">— escolha —</option>{e.options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                            </select>
+                          ) : (
+                            <input className={cls} name={f} value={value} onChange={ev => set(ev.target.value)} aria-invalid={e ? 'true' : undefined} aria-describedby={e ? `err-${f}` : undefined} data-testid={`owner-${f}`} />
+                          )}
+                          {e && <span id={`err-${f}`} className="block mt-0.5 text-[11px] leading-snug text-red-700" data-testid={`owner-err-${f}`}>{e.message}</span>}
+                        </label>
+                      )
+                    })}
+                  </div>
+                  <p className="text-[11px] text-[#666]">Morada: pode ficar sem número de porta. Se o titular não tiver código postal, deixe o campo vazio: nunca se envia um valor inventado.</p>
+                  <div className="flex flex-wrap gap-2">
+                    <button disabled={!!busy} className={`${btn} bg-[#0B0B0D] text-white`} onClick={saveAndValidate} data-testid="owner-validate">{(busy === 'validate' || busy === 'owner') && <Loader2 size={14} className="animate-spin" />} Guardar e validar na Hostinger</button>
+                    <button disabled={!!busy || !owner} className={`${btn} border border-[#E2E8F0] text-[#555]`} onClick={async () => { await act('owner', { owner }); setOwner(null); await load() }} data-testid="owner-save">Só guardar</button>
+                  </div>
+                </div>
+              )}
+
+              {result && !(result.fields && result.fields.length) && (
+                <div className={`p-3 rounded-xl border ${result.ok ? 'bg-green-50 border-green-200 text-green-800' : result.stage === 'purchase_unconfirmed' ? 'bg-amber-50 border-amber-300 text-amber-900' : 'bg-red-50 border-red-200 text-red-800'}`} role="status" data-testid="hostinger-result" data-stage={result.stage ?? ''}>
                   {result.ok ? <CheckCircle2 size={15} className="inline mr-1" /> : <AlertTriangle size={15} className="inline mr-1" />}{result.message}
-                  {result.errors && Object.keys(result.errors).length > 0 && <pre className="mt-2 text-[11px] whitespace-pre-wrap">{JSON.stringify(result.errors, null, 1)}</pre>}
+                  {result.stage === 'temporary' && <span className="block text-xs mt-1">Falha temporária antes da compra: {result.canRetry ? 'pode validar novamente.' : 'consulte o estado antes de repetir.'}</span>}
                 </div>
               )}
 
@@ -140,7 +185,8 @@ export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: str
                 {op?.status === 'succeeded' && op.nsStatus !== 'applied' && <button disabled={!!busy} onClick={() => act('nameservers')} className={`${btn} border border-[#E2E8F0]`} data-testid="hostinger-apply-ns">Aplicar nameservers</button>}
                 {op?.status === 'succeeded' && op.dnsStatus !== 'confirmed' && <button disabled={!!busy} onClick={() => act('dns')} className={`${btn} border border-[#E2E8F0]`} data-testid="hostinger-check-dns">Verificar DNS</button>}
                 {(op?.status === 'unknown' || (op && op.provider !== 'hostinger' && op.status === 'submitted')) && <button disabled={!!busy} onClick={() => { const note = window.prompt(op?.provider !== 'hostinger' ? `Confirme que no fornecedor «${op?.provider}» não houve registo de ${p.domain}:` : 'Confirme o que verificou no hPanel (ex.: «sem encomenda nem domínio na conta»):'); if (note) act('release', { note }) }} className={`${btn} border border-amber-400 text-amber-900`} data-testid="hostinger-release">Libertar nova tentativa…</button>}
-                {p.ownerMissing.length === 0 && !owner && p.next !== 'done' && <button onClick={() => setOwner({ ...p.owner })} className={`${btn} border border-[#E2E8F0] text-[#555]`}>Editar titular</button>}
+                {(p.next === 'purchase' || p.next === 'blocked') && (!op || ['pending', 'failed'].includes(op.status)) && <button disabled={!!busy} onClick={async () => { await act('validate'); await load() }} className={`${btn} border border-[#E2E8F0]`} data-testid="hostinger-validate">{busy === 'validate' && <Loader2 size={14} className="animate-spin" />} Validar dados do titular (sem comprar)</button>}
+                {p.ownerMissing.length === 0 && !owner && <button onClick={() => setOwner({ ...p.owner })} className={`${btn} border border-[#E2E8F0] text-[#555]`}>Editar titular</button>}
                 <button disabled={!!busy} onClick={load} className={`${btn} border border-[#E2E8F0] text-[#555]`}><RefreshCw size={14} /> Actualizar</button>
               </div>
               <p className="text-[11px] text-[#888]">«Registado» só depois de a Hostinger o confirmar. Em caso de timeout, a consulta de estado é obrigatória antes de qualquer nova compra. Para registos feitos fora daqui continue a usar «Marcar como registado…» (nunca gera cobrança).</p>

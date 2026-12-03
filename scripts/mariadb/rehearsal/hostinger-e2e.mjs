@@ -237,13 +237,15 @@ try {
 
   // ── 9. Dados do titular exigidos pela extensão ──
   console.log('\n9. Dados do titular em falta')
+  // perfis WHOIS já criados (nesta ou em execuções anteriores) seriam reutilizados: partir de uma conta limpa para provar a recusa do 422
+  await fetch(`${SIM}/_whois_clear`, { method: 'POST' }); await db.query("DELETE FROM registrar_contacts WHERE provider = 'hostinger'")
   await db.query("UPDATE profiles SET country = 'PT' WHERE email = 'cliente2@ensaio.test'")
   await db.query("UPDATE clients c JOIN profiles p ON p.id = c.profile_id SET c.postal_code = NULL WHERE p.email = 'cliente2@ensaio.test'")
   const zip = await order(c2, 'titular')
   p = await pv(zip.svc.id)
   const pc = (await stats()).purchaseCalls
   r = await hst('purchase', zip.svc.id, { confirmToken: p.confirmToken })
-  ok(r.json?.outcome === 'needs_correction' && JSON.stringify(r.json?.errors).includes('zip') && (await stats()).purchaseCalls === pc, 'perfil WHOIS recusado (falta código postal) → corrigir antes de comprar')
+  ok(r.json?.outcome === 'needs_correction' && r.json?.fields?.some(f => f.field === 'zip' && /Código postal/.test(f.message)) && r.json?.purchaseSent === false && !('errors' in r.json) && (await stats()).purchaseCalls === pc, 'perfil WHOIS recusado (falta código postal) → mensagem junto do campo; nenhuma compra enviada')
   r = await hst('owner', zip.svc.id, { owner: { zip: '1000-001' } })
   p = await pv(zip.svc.id)
   r = await hst('purchase', zip.svc.id, { confirmToken: p.confirmToken })

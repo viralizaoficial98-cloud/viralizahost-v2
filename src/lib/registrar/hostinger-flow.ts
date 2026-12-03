@@ -6,6 +6,7 @@ import { getDefaultNameservers } from '@/lib/commerce/nameserver-settings'
 import { RegistrarTimeout } from './types'
 import { hostingerForDomain, registrarDomain } from './settings'
 import { selectDomainPrice } from './hostinger-catalog'
+import { deriveFixes, friendly, parseIssues, sanitizedSummary, type FieldMessage } from './whois-errors'
 import { HostingerError, hostingerAdapter, type DomainDetails, type HostingerClient, type PortfolioDomain } from './hostinger'
 
 // Registo na Hostinger a partir de uma encomenda PAGA, sempre com autorização explícita de um
@@ -141,22 +142,59 @@ const VERIFY_MSG: Record<string, string> = {
   contact_verification: 'O registo aguarda a verificação do contacto do titular: conclua-a no hPanel (Domínios); o registo continua depois.',
 }
 
-async function ensureWhois(client: HostingerClient, profileId: string, ext: string, o: Owner): Promise<{ id: number } | { errors: Record<string, unknown>; message: string }> {
+const normName = (x: unknown) => String(x ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '')
+export type WhoisOutcome =
+  | { id: number; reused: boolean }
+  | { rejected: true; fields: FieldMessage[]; summary: string }
+  | { temporary: true; message: string }
+
+/** Detalhes enviados (chaves de morada, código postal, país, província, telefone). O telefone segue como foi guardado; se a Hostinger pedir o
+ *  indicativo à parte, a própria resposta 422 diz como (chave e valores aceites) e há UMA nova tentativa (só do perfil, sem custo). */
+function whoisDetails(o: Owner): Record<string, string> {
+  return Object.fromEntries((['first_name', 'last_name', 'company_name', 'email', 'phone', 'address', 'city', 'state', 'zip', 'country'] as const).filter(k => o[k]).map(k => [k, o[k]]))
+}
+
+/** Perfil WHOIS do titular para a extensão: 1) o que já criámos (mesmos dados); 2) um perfil EXISTENTE da conta com o mesmo titular (GET /whois,
+ *  sem criar nada); 3) cria um novo. Rejeições 422 → avisos por campo; falhas temporárias → mensagem própria. Nunca compra. */
+async function ensureWhois(client: HostingerClient, profileId: string, ext: string, o: Owner, actor?: string | null, opId?: string): Promise<WhoisOutcome> {
   const tld = ext.replace(/^\./, '')
-  const details: Record<string, string> = Object.fromEntries(
-    (['first_name', 'last_name', 'company_name', 'email', 'phone', 'address', 'city', 'state', 'zip', 'country'] as const).filter(k => o[k]).map(k => [k, o[k]]))
+  const details = whoisDetails(o)
   const entity = o.company_name ? 'organization' : 'individual'
   const hash = sha(JSON.stringify({ tld, entity, details }))
   const db = getPool()
   const [[c]] = await db.query("SELECT provider_contact_id FROM registrar_contacts WHERE provider = 'hostinger' AND profile_id = ? AND tld = ? AND details_hash = ?", [profileId, tld, hash]) as any
-  if (c) return { id: Number(c.provider_contact_id) }
+  if (c) return { id: Number(c.provider_contact_id), reused: true }
+  const remember = (id: number) => db.query("INSERT IGNORE INTO registrar_contacts (id, provider, profile_id, tld, details_hash, provider_contact_id) VALUES (?, 'hostinger', ?, ?, ?, ?)", [randomUUID(), profileId, tld, hash, String(id)])
   try {
-    const w = await client.createWhois({ tld, country: o.country, entity_type: entity, whois_details: details })
-    if (!w?.id) return { errors: {}, message: 'A Hostinger não devolveu o identificador do perfil WHOIS.' }
-    await db.query("INSERT IGNORE INTO registrar_contacts (id, provider, profile_id, tld, details_hash, provider_contact_id) VALUES (?, 'hostinger', ?, ?, ?, ?)", [randomUUID(), profileId, tld, hash, String(w.id)])
-    return { id: Number(w.id) }
+    // Perfil já existente para este titular (evita criar duplicados e dados novos): mesma extensão, país, tipo, e-mail e nome
+    const existing = await client.whoisProfiles(tld).catch(() => [])
+    const hit = existing.find(w => (w.tld ?? tld).replace(/^\./, '').toLowerCase() === tld.toLowerCase() && String(w.country ?? '').toUpperCase() === o.country && (w.entity_type ?? entity) === entity
+      && normName((w.whois_details as any)?.email) === normName(o.email) && normName((w.whois_details as any)?.first_name) === normName(o.first_name) && normName((w.whois_details as any)?.last_name) === normName(o.last_name))
+    if (hit?.id) { await remember(Number(hit.id)); if (opId) await event(opId, 'whois', { outcome: 'reused', message: `perfil WHOIS existente ${hit.id} reutilizado`, actor }); return { id: Number(hit.id), reused: true } }
+    let sent = { ...details }, adapted = false, issues
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const w = await client.createWhois({ tld, country: o.country, entity_type: entity, whois_details: sent })
+        if (!w?.id) return { temporary: true, message: 'A Hostinger não devolveu o identificador do perfil de contacto. Pode validar novamente.' }
+        await remember(Number(w.id))
+        if (opId) await event(opId, 'whois', { outcome: adapted ? 'created_adapted' : 'created', message: `perfil WHOIS ${w.id} criado${adapted ? ' (campos ajustados ao formato indicado pela API)' : ''}`, actor })
+        return { id: Number(w.id), reused: false }
+      } catch (e) {
+        if (!(e instanceof HostingerError && e.status === 422)) throw e
+        issues = parseIssues(e.errors ?? {})
+        const fix = attempt === 0 ? deriveFixes(issues, sent, o) : { patch: {}, notes: [] }
+        if (attempt === 0 && Object.keys(fix.patch).length) { sent = { ...sent, ...fix.patch }; adapted = true; continue }
+        break
+      }
+    }
+    const fields = (issues ?? []).map(i => friendly(i, { owner: o, sent, adapted }))
+    const summary = sanitizedSummary(issues ?? [])
+    if (opId) await event(opId, 'whois', { http: 422, outcome: 'needs_correction', message: summary || 'dados do titular rejeitados', actor })
+    return { rejected: true, fields: fields.length ? fields : [{ field: '_other', key: '_general', message: 'A Hostinger recusou os dados do titular. Envie os dados para revisão.' }], summary }
   } catch (e) {
-    if (e instanceof HostingerError && e.status === 422) return { errors: e.errors ?? {}, message: 'A Hostinger recusou os dados do titular para esta extensão.' }
+    if (e instanceof RegistrarTimeout) return { temporary: true, message: 'A Hostinger não respondeu a tempo ao validar os dados do titular. Pode validar novamente.' }
+    if (e instanceof HostingerError && (e.status === 0 || e.status >= 500 || e.status === 429)) return { temporary: true, message: `A Hostinger está indisponível neste momento (${e.status === 0 ? 'sem ligação' : `HTTP ${e.status}`}). Pode validar novamente dentro de instantes.` }
+    if (e instanceof HostingerError && e.status === 401) throw new FlowError('Token da Hostinger recusado (401): verifique Integrações → Registrador.', 409)
     throw e
   }
 }
@@ -210,9 +248,11 @@ export async function preview(serviceId: string): Promise<Preview> {
     return done({ ...base, blockers: [`Há uma tentativa anterior no fornecedor «${op.provider}» por resolver (${op.status}). Confirme nesse fornecedor se houve registo: se houve, use «Marcar como registado…»; se não houve, use «Libertar nova tentativa…».`] })
   }
   // Pedido já enviado ou resposta perdida: consultar antes de tudo
+  if (op && op.status === 'unknown') base.blockers.push(UNCONFIRMED)
   if (op && (['submitted', 'unknown'].includes(op.status))) {
     return done({ ...base, next: 'reconcile', notes: [op.provider_status === 'payment_pending' ? 'Pagamento à Hostinger em processamento (HTTP 202). Consulte o estado: nenhuma nova compra é feita.' : 'Já existe um pedido enviado à Hostinger. Consulte o estado antes de qualquer nova tentativa.'] })
   }
+  if (op?.provider_status === 'whois_review' && ['pending', 'failed'].includes(op.status)) base.notes.push(`${op.message ?? 'Pendente de revisão: a Hostinger rejeitou dados do titular.'} Nenhum pedido de compra foi enviado: corrija os campos e valide novamente.`)
   try {
     // O domínio já está na conta Hostinger? (encomendas antigas, compra feita no hPanel, 202 concluído)
     const details = await c.domain(s.domain)
@@ -250,7 +290,16 @@ export async function preview(serviceId: string): Promise<Preview> {
 
 /* ───────────── Acções ───────────── */
 
-export interface ActionResult { ok: boolean; outcome: string; message: string; preview?: Preview; errors?: Record<string, unknown> }
+export type ResultStage = 'ok' | 'validation_rejected' | 'temporary' | 'purchase_rejected' | 'purchase_unconfirmed' | 'blocked'
+export interface ActionResult {
+  ok: boolean; outcome: string; message: string; preview?: Preview
+  /** Rejeições do WHOIS por campo (já em português; nunca o corpo da API). */
+  fields?: FieldMessage[]; summary?: string; stage?: ResultStage
+  /** Houve um pedido de compra enviado à Hostinger? (false = nenhum pedido de compra foi enviado) */
+  purchaseSent?: boolean; canRetry?: boolean; reference?: string | null
+}
+const NO_PURCHASE = 'Nenhum pedido de compra foi enviado.'
+const UNCONFIRMED = 'Resultado por confirmar. Consulte o estado na Hostinger antes de repetir.'
 
 async function activateRegistered(s: any, opId: string, ref: string | null, client: HostingerClient, actor: string | null) {
   await setOp(opId, { status: 'succeeded', provider_ref: ref, provider_status: 'registered', message: 'Registo confirmado pela Hostinger.' })
@@ -280,6 +329,41 @@ async function applyNameserversInternal(s: any, opId: string, client: HostingerC
   return false
 }
 
+/** Rejeição dos dados do titular antes da compra: fica «Pendente de revisão» (sem comprar, sem inventar valores). */
+async function whoisRejected(opId: string, w: { fields: FieldMessage[]; summary: string }, p: Preview | undefined): Promise<ActionResult> {
+  const names = [...new Set(w.fields.map(f => f.message.split(' — ')[0]))].slice(0, 6).join(', ')
+  await getPool().query("UPDATE registrar_operations SET provider_status = 'whois_review', message = ? WHERE id = ? AND status IN ('pending','failed')", [clean(`Pendente de revisão: a Hostinger rejeitou ${names}.`), opId]).catch(() => {})
+  return { ok: false, outcome: 'needs_correction', stage: 'validation_rejected', purchaseSent: false, canRetry: true, fields: w.fields, summary: w.summary, preview: p,
+    message: `${NO_PURCHASE} A Hostinger rejeitou ${w.fields.length} campo(s) do titular: corrija-os e valide novamente.` }
+}
+async function clearWhoisReview(opId: string) {
+  await getPool().query("UPDATE registrar_operations SET provider_status = NULL, message = NULL WHERE id = ? AND provider_status = 'whois_review'", [opId]).catch(() => {})
+}
+
+/** Valida os dados do titular na Hostinger SEM comprar: reutiliza ou cria o perfil de contacto (sem custo) e devolve avisos por campo. */
+export async function validateOwner(serviceId: string, adminId: string): Promise<ActionResult> {
+  const s = await loadService(serviceId)
+  if (s.payment_status !== 'paid') throw new FlowError('Pagamento do cliente por validar.', 409)
+  const h = await hostingerForDomain(s.domain)
+  if ('error' in h) throw new FlowError(h.error, 409)
+  const op = await ensureOperation(s, h.mode)
+  if (!['pending', 'failed'].includes(op.status)) return { ok: false, outcome: 'not_pending', stage: 'blocked', purchaseSent: true, message: op.status === 'unknown' ? UNCONFIRMED : 'Já existe um pedido enviado à Hostinger: a validação dos dados do titular já não se aplica.' }
+  const owner = await loadOwner(s.profile_id)
+  const miss = ownerMissing(owner)
+  if (miss.length) {
+    const fields: FieldMessage[] = miss.map(f => ({ field: f, key: f, message: f === 'phone' ? 'Telefone — Verifique o indicativo e o número local.' : `${OWNER_LABEL[f]} — Campo obrigatório. Preencha-o antes de validar.` }))
+    return { ok: false, outcome: 'needs_correction', stage: 'validation_rejected', purchaseSent: false, canRetry: true, fields, message: `${NO_PURCHASE} Faltam ou estão inválidos ${fields.length} campo(s) do titular.` }
+  }
+  await lock(op.id)
+  try {
+    const w = await ensureWhois(h.client, s.profile_id, h.extension, owner, adminId, op.id)
+    if ('rejected' in w) return await whoisRejected(op.id, w, undefined)
+    if ('temporary' in w) return { ok: false, outcome: 'temporary', stage: 'temporary', purchaseSent: false, canRetry: true, message: `${w.message} ${NO_PURCHASE}` }
+    await clearWhoisReview(op.id)
+    return { ok: true, outcome: 'validated', stage: 'ok', purchaseSent: false, message: `Dados do titular aceites pela Hostinger${w.reused ? ' (perfil existente reutilizado)' : ''}. ${NO_PURCHASE}` }
+  } finally { await unlock(op.id) }
+}
+
 /** Compra autorizada. confirmToken tem de corresponder ao que o administrador viu. */
 export async function purchase(serviceId: string, confirmToken: string, adminId: string): Promise<ActionResult> {
   const s = await loadService(serviceId)
@@ -291,11 +375,10 @@ export async function purchase(serviceId: string, confirmToken: string, adminId:
     const p = await preview(serviceId)  // revalida tudo no servidor (pagamento, portefólio, disponibilidade, custo, titular)
     if (p.next !== 'purchase') return { ok: false, outcome: p.next, message: p.blockers[0] ?? p.notes[0] ?? 'Compra não permitida neste estado.', preview: p }
     if (!confirmToken || confirmToken !== p.confirmToken) return { ok: false, outcome: 'changed', message: 'Os dados mudaram desde a pré-visualização (custo, titular, nameservers ou método de pagamento). Reveja antes de confirmar.', preview: p }
-    const w = await ensureWhois(h.client, s.profile_id, h.extension, p.owner)
-    if ('errors' in w) {
-      await event(op.id, 'whois', { http: 422, outcome: 'needs_correction', message: JSON.stringify(w.errors), actor: adminId })
-      return { ok: false, outcome: 'needs_correction', message: `${w.message} Corrija os campos indicados (nada foi comprado).`, errors: w.errors, preview: p }
-    }
+    const w = await ensureWhois(h.client, s.profile_id, h.extension, p.owner, adminId, op.id)
+    if ('rejected' in w) return await whoisRejected(op.id, w, p)
+    if ('temporary' in w) return { ok: false, outcome: 'temporary', stage: 'temporary', purchaseSent: false, canRetry: true, message: `${w.message} ${NO_PURCHASE}`, preview: p }
+    await clearWhoisReview(op.id)
     // Passa a «submitted» de forma atómica: só um pedido de compra por item, para sempre
     const [claim] = await getPool().query(`UPDATE registrar_operations SET status = 'submitted', attempts = attempts + 1, authorized_by = ?, authorized_at = CURRENT_TIMESTAMP(6),
       cost_amount = ?, cost_minor = ?, cost_currency = ?, item_id = ?, provider_status = 'requested', message = 'Compra pedida à Hostinger.' WHERE id = ? AND status IN ('pending','failed')`,
@@ -310,14 +393,14 @@ export async function purchase(serviceId: string, confirmToken: string, adminId:
       const timeout = e instanceof RegistrarTimeout
       await setOp(op.id, { status: 'unknown', provider_status: 'no_response', message: timeout ? 'Compra sem resposta (timeout): consultar o portefólio antes de qualquer nova tentativa.' : 'Ligação perdida durante a compra: consultar o portefólio.' })
       await event(op.id, 'purchase_response', { outcome: 'unknown', message: (e as Error).message, actor: adminId })
-      return { ok: false, outcome: 'unknown', message: 'Sem resposta conclusiva da Hostinger. Use «Consultar estado na Hostinger»: nenhuma nova compra é feita antes dessa consulta.' }
+      return { ok: false, outcome: 'unknown', stage: 'purchase_unconfirmed', purchaseSent: true, canRetry: false, message: UNCONFIRMED }
     }
     const order = (r.json as any)?.data ?? r.json ?? {}
     const orderId = order?.id != null ? String(order.id) : null
     if (r.status === 202) {
       await setOp(op.id, { provider_order_id: orderId, provider_status: 'payment_pending', message: 'Pagamento à Hostinger em processamento (HTTP 202): o domínio ainda não está registado.' })
       await event(op.id, 'purchase_response', { http: 202, outcome: 'payment_pending', message: `encomenda ${orderId ?? '?'}`, actor: adminId })
-      return { ok: true, outcome: 'payment_pending', message: 'A Hostinger está a processar o pagamento (HTTP 202). O domínio ainda não está registado: use «Consultar estado na Hostinger» mais tarde.' }
+      return { ok: true, outcome: 'payment_pending', stage: 'ok', purchaseSent: true, message: 'A Hostinger está a processar o pagamento (HTTP 202). O domínio ainda não está registado: use «Consultar estado na Hostinger» mais tarde.' }
     }
     if (r.status >= 200 && r.status < 300) {
       await setOp(op.id, { provider_order_id: orderId, provider_status: String(order?.status ?? 'ordered').slice(0, 64), message: 'Encomenda criada na Hostinger; a confirmar o registo.' })
@@ -328,12 +411,12 @@ export async function purchase(serviceId: string, confirmToken: string, adminId:
     if (r.status >= 500 || r.status === 0 || r.status === 409) {
       await setOp(op.id, { status: 'unknown', provider_status: `http_${r.status}`, message: `Resposta ambígua (HTTP ${r.status}): consultar o portefólio.` })
       await event(op.id, 'purchase_response', { http: r.status, outcome: 'unknown', message: err.message, actor: adminId })
-      return { ok: false, outcome: 'unknown', message: `Resposta ambígua da Hostinger (HTTP ${r.status}). Use «Consultar estado na Hostinger» antes de qualquer nova tentativa.` }
+      return { ok: false, outcome: 'unknown', stage: 'purchase_unconfirmed', purchaseSent: true, canRetry: false, message: UNCONFIRMED }
     }
     // 401/422/…: recusado — nada comprado; pode voltar a tentar depois de corrigir
     await setOp(op.id, { status: 'failed', provider_status: `http_${r.status}`, message: `Recusado pela Hostinger: ${clean(err.message)}` })
     await event(op.id, 'purchase_response', { http: r.status, outcome: 'failed', message: err.message, actor: adminId })
-    return { ok: false, outcome: 'failed', message: `A Hostinger recusou o pedido (HTTP ${r.status}): ${clean(err.message)}. Nada foi comprado.`, errors: err.errors ?? undefined }
+    return { ok: false, outcome: 'failed', stage: 'purchase_rejected', purchaseSent: true, canRetry: true, message: `A Hostinger recusou o pedido de compra (HTTP ${r.status}). Nada foi comprado. Referência: ${s.order_number}.`, reference: s.order_number }
   } finally { await unlock(op.id) }
 }
 
@@ -404,8 +487,9 @@ export async function completeSetup(serviceId: string, adminId: string): Promise
     const owner = await loadOwner(s.profile_id)
     const miss = ownerMissing(owner)
     if (miss.length) return { ok: false, outcome: 'needs_correction', message: `Faltam dados do titular: ${miss.map(f => OWNER_LABEL[f]).join(', ')}.` }
-    const w = await ensureWhois(h.client, s.profile_id, h.extension, owner)
-    if ('errors' in w) return { ok: false, outcome: 'needs_correction', message: `${w.message} Corrija os campos indicados.`, errors: w.errors }
+    const w = await ensureWhois(h.client, s.profile_id, h.extension, owner, adminId, op.id)
+    if ('rejected' in w) return await whoisRejected(op.id, w, undefined)
+    if ('temporary' in w) return { ok: false, outcome: 'temporary', stage: 'temporary', purchaseSent: false, canRetry: true, message: `${w.message} Nada foi pedido à Hostinger.` }
     const contacts = { owner_id: w.id, admin_id: w.id, billing_id: w.id, tech_id: w.id }
     await getPool().query("UPDATE registrar_operations SET status = 'submitted', authorized_by = ?, authorized_at = CURRENT_TIMESTAMP(6) WHERE id = ?", [adminId, op.id])
     const r = await h.client.setup(s.domain, { domain_contacts: contacts })
@@ -417,7 +501,7 @@ export async function completeSetup(serviceId: string, adminId: string): Promise
     const err = h.client.errorOf(r)
     await event(op.id, 'setup', { http: r.status, outcome: 'failed', message: err.message, actor: adminId })
     if (r.status === 404) return { ok: false, outcome: 'not_awaiting', message: 'A Hostinger indica que o domínio não está a aguardar configuração (404). Verifique no hPanel.' }
-    if (r.status === 422) return { ok: false, outcome: 'needs_correction', message: `A Hostinger recusou os dados (422): ${clean(err.message)}`, errors: err.errors ?? undefined }
+    if (r.status === 422) return { ok: false, outcome: 'needs_correction', stage: 'validation_rejected', purchaseSent: false, message: `A Hostinger recusou a conclusão do registo (422). Reveja os dados do titular. Referência: ${s.order_number}.`, reference: s.order_number }
     return { ok: false, outcome: 'manual', message: `Não foi possível concluir pela API (HTTP ${r.status}). Conclua no hPanel: Domínios → ${s.domain} → concluir registo.` }
   } catch (e) {
     await event(op.id, 'setup', { outcome: 'unknown', message: (e as Error).message, actor: adminId })

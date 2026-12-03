@@ -19,7 +19,7 @@ await c.query(\"DELETE FROM hosting_accounts WHERE cpanel_username='mariaacu'\")
 await c.query(\"DELETE FROM whm_accounts WHERE whm_username IN ('joaoconc','mariaacu','semdono','dupdom')\");await c.end()})()"
 fail=0
 run() { echo; echo "=== $1"; shift; "$@" || fail=$((fail+1)); }
-run "Regras: catálogo de domínios Hostinger e especificações VPS (unidades)" node --test scripts/registrar/hostinger-catalog.test.mjs scripts/vps/vps-specs.test.mjs scripts/vps/vps-protected.test.mjs scripts/vps/vps-country.test.mjs
+run "Regras: catálogo de domínios Hostinger e especificações VPS (unidades)" node --test scripts/registrar/hostinger-catalog.test.mjs scripts/registrar/whois-errors.test.mjs scripts/vps/vps-specs.test.mjs scripts/vps/vps-protected.test.mjs scripts/vps/vps-country.test.mjs
 run "Compras, pagamentos e activação" node --env-file=.env.local scripts/mariadb/rehearsal/commerce-e2e.mjs
 run "Área do Cliente, renovações, catálogo" node --env-file=.env.local scripts/mariadb/rehearsal/client-area-e2e.mjs
 run "Importação WHM" node --env-file=.env.local scripts/mariadb/rehearsal/whm-import-e2e.mjs
@@ -28,6 +28,7 @@ run "Associação manual vs. opção de confirmação de e-mail (activada/desact
 run "Contas: verificação de e-mail e eliminação" node --env-file=.env.local scripts/mariadb/rehearsal/account-email-e2e.mjs
 run "Painel: receita, acções pendentes, registrador e WHM" node --env-file=.env.local scripts/mariadb/rehearsal/admin-ops-e2e.mjs
 run "Registrador Hostinger (API simulada): compra autorizada, 202, timeout, recuperação" node --env-file=.env.local scripts/mariadb/rehearsal/hostinger-e2e.mjs
+run "Registar na Hostinger: rejeições do WHOIS (resposta longa) por campo, correcção parcial, morada angolana sem porta/código postal, reutilização de perfil, falha temporária, duplo clique e «por confirmar» (desktop + telemóvel)" node --env-file=.env.local scripts/mariadb/rehearsal/hostinger-whois-e2e.cjs
 run "Hostinger activada depois da encomenda: botão em Encomendas" node --env-file=.env.local scripts/mariadb/rehearsal/hostinger-activation-e2e.cjs
 run "Catálogo de domínios e cartões da página inicial" node --env-file=.env.local scripts/mariadb/rehearsal/domain-catalog-e2e.cjs
 if [ "${SKIP_UI:-0}" = "1" ]; then
