@@ -15,6 +15,7 @@ interface Preview {
   availability: string | null
   portfolio: { status: string | null; registered: boolean; verification: string | null } | null
   operation: { provider: string; status: string; providerStatus: string | null; providerOrderId: string | null; providerRef: string | null; nsStatus: string | null; nsMessage: string | null; dnsStatus: string | null; attempts: number; message: string | null; authorizedAt: string | null } | null
+  setup?: { profile: { id: number; source: string; entity_type: string | null; country: string | null; holder: { first_name: string; last_name: string; company_name: string; email: string; country: string; entity_type: string }; matches: boolean; mismatches: string[] } | null; contacts: { owner_id: number; admin_id: number; tech_id: number; billing_id: number } | null; problems: string[] }
   next: 'purchase' | 'setup' | 'reconcile' | 'link' | 'blocked' | 'done'
   blockers: string[]; notes: string[]; confirmToken: string | null
 }
@@ -23,7 +24,7 @@ interface Result { ok: boolean; message: string; general?: boolean; generalMessa
 const OWNER_FIELDS = ['first_name', 'last_name', 'company_name', 'email', 'phone', 'address', 'city', 'state', 'zip', 'country', 'tax_id']
 const money = (n: number, c: string) => `${n.toLocaleString('pt-PT', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${c}`
 const OP_STATUS: Record<string, string> = { pending: 'Por enviar', submitted: 'Pedido enviado', succeeded: 'Registado', failed: 'Recusado / por repetir', unknown: 'Inconclusivo — revisão manual' }
-const PROVIDER_STATUS: Record<string, string> = { whois_review: 'Pendente de revisão (dados do titular)', payment_pending: 'Pagamento ao fornecedor pendente (HTTP 202)', awaiting_setup: 'Pago — a aguardar configuração', setup_requested: 'Conclusão pedida', registered: 'Registado', requested: 'Compra pedida', no_response: 'Sem resposta (timeout)', released: 'Libertado após revisão' }
+const PROVIDER_STATUS: Record<string, string> = { whois_review: 'Pendente de revisão (dados do titular)', payment_pending: 'Pagamento ao fornecedor pendente (HTTP 202)', awaiting_setup: 'Pago — a aguardar configuração', setup_requested: 'Conclusão pedida', setup_unconfirmed: 'Conclusão pedida — resposta por confirmar', registered: 'Registado', requested: 'Compra pedida', no_response: 'Sem resposta (timeout)', released: 'Libertado após revisão' }
 
 export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: string; onClose: (changed: boolean) => void }) {
   const [p, setP] = useState<Preview | null>(null)
@@ -180,8 +181,27 @@ export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: str
                 </div>
               )}
 
+              {p.next === 'setup' && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 space-y-2" data-testid="hostinger-setup-panel">
+                  <p className="text-amber-900"><strong>Assinatura existente na Hostinger</strong>{p.portfolio?.status ? ` (estado «${p.portfolio.status}»)` : ''}: {p.domain} já está no portefólio da conta e aguarda configuração. «Concluir registo na Hostinger» usa <code>POST /portfolio/{'{domínio}'}/setup</code> e <strong>não cria nova compra</strong>.</p>
+                  {p.setup?.profile ? (
+                    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-[13px]" data-testid="hostinger-setup-holder">
+                      <dt className="text-[#555]">Perfil WHOIS</dt><dd data-testid="hostinger-setup-profile">{p.setup.profile.id} · {p.setup.profile.entity_type === 'organization' ? 'empresa' : 'particular'} · {p.setup.profile.country}</dd>
+                      <dt className="text-[#555]">Titular</dt><dd>{[p.setup.profile.holder.first_name, p.setup.profile.holder.last_name].filter(Boolean).join(' ')}{p.setup.profile.holder.company_name ? ` · ${p.setup.profile.holder.company_name}` : ''}</dd>
+                      <dt className="text-[#555]">E-mail</dt><dd>{p.setup.profile.holder.email}</dd>
+                      <dt className="text-[#555]">Contactos enviados</dt><dd data-testid="hostinger-setup-contacts">titular, administrativo, técnico e faturação = perfil {p.setup.profile.id}</dd>
+                      <dt className="text-[#555]">Confere com a encomenda</dt><dd className="text-green-800">Sim (nome, e-mail, país, tipo{p.setup.profile.holder.company_name ? ' e empresa' : ''})</dd>
+                    </dl>
+                  ) : <p className="text-[13px]">Ainda não existe um perfil WHOIS deste titular: será criado (sem custo) com os dados acima e enviado nos quatro contactos.</p>}
+                  <label className="flex items-start gap-2"><input type="checkbox" checked={accept} onChange={e => setAccept(e.target.checked)} className="mt-1" data-testid="hostinger-setup-accept" /> Confirmo concluir o registo de {p.domain} com o titular indicado (sem nova compra).</label>
+                </div>
+              )}
+              {p.next === 'blocked' && p.setup?.profile && !p.setup.profile.matches && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-800" data-testid="hostinger-setup-mismatch">O perfil WHOIS {p.setup.profile.id} não corresponde ao titular da encomenda ({p.setup.profile.mismatches.join(', ')}). Nada foi enviado.</div>
+              )}
+
               <div className="flex flex-wrap gap-2">
-                {p.next === 'setup' && <button disabled={!!busy} onClick={() => act('setup')} className={`${btn} bg-[#F5B700] text-black`} data-testid="hostinger-setup">{busy === 'setup' && <Loader2 size={14} className="animate-spin" />} Concluir registo (sem nova compra)</button>}
+                {p.next === 'setup' && <button disabled={!accept || !!busy} onClick={() => act('setup', { confirmToken: p.confirmToken })} className={`${btn} bg-[#F5B700] text-black`} data-testid="hostinger-setup">{busy === 'setup' && <Loader2 size={14} className="animate-spin" />} Concluir registo na Hostinger</button>}
                 {p.next === 'link' && <button disabled={!!busy} onClick={() => act('link')} className={`${btn} bg-[#F5B700] text-black`} data-testid="hostinger-link">{busy === 'link' && <Loader2 size={14} className="animate-spin" />} Associar domínio já registado (sem nova compra)</button>}
                 {(p.next === 'reconcile' || ((op?.status === 'unknown' || op?.status === 'submitted') && op?.provider === 'hostinger')) && <button disabled={!!busy} onClick={() => act('reconcile')} className={`${btn} border border-[#E2E8F0]`} data-testid="hostinger-reconcile">{busy === 'reconcile' ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />} Consultar estado na Hostinger</button>}
                 {op?.status === 'succeeded' && op.nsStatus !== 'applied' && <button disabled={!!busy} onClick={() => act('nameservers')} className={`${btn} border border-[#E2E8F0]`} data-testid="hostinger-apply-ns">Aplicar nameservers</button>}

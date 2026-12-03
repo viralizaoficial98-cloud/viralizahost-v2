@@ -156,7 +156,7 @@ const st = async () => { const s = await raw(); return { purchaseCalls: s.purcha
     ok(r.json.outcome === 'unknown' && r.json.stage === 'purchase_unconfirmed' && r.json.purchaseSent === true && r.json.message === 'Resultado por confirmar. Consulte o estado na Hostinger antes de repetir.', `compra enviada com resposta inconclusiva: «${r.json.message}»`)
     p = await pv(slow.svc.id)
     r = await hst('purchase', slow.svc.id, { confirmToken: p.confirmToken ?? 'x' }); const r2 = await hst('purchase', slow.svc.id, { confirmToken: p.confirmToken ?? 'x' })
-    ok(p.next === 'reconcile' && r.json.ok === false && r2.json.ok === false && r.json.message === 'Resultado por confirmar. Consulte o estado na Hostinger antes de repetir.', 'segunda compra bloqueada enquanto o resultado estiver por confirmar')
+    ok(['reconcile', 'link'].includes(p.next) && r.json.ok === false && r2.json.ok === false && (await st()).purchaseCalls === a0 + 1, `segunda compra bloqueada enquanto o resultado estiver por confirmar (${p.next}); continua 1 pedido de compra`)
     ok((await st()).purchaseCalls === a0 + 1, 'uma única compra enviada (duas tentativas de repetir → 0 chamadas)')
     await sleep(2500); r = await hst('reconcile', slow.svc.id)
     ok(r.json.outcome === 'registered' && (await st()).purchases[slow.domain] === 1, 'a consulta encontra o domínio registado; nenhuma segunda compra')

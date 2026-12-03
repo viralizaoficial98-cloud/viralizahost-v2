@@ -156,6 +156,8 @@ const subs = new Map() // subscription_id → dados (custos/renovação)
 const fws = new Map()  // firewall id → { id, name, rules, vms:Set }
 let dcSet = 'default'
 let nextPurchase = null
+let nextDomainPurchase = null   // POST /_next_domain?mode=erro500: a PRÓXIMA compra de domínio cria a subscrição (a aguardar configuração) e responde 500
+let setupMode = 'ok'            // POST /_setup?mode=ok|aceita|erro500|recusa422: ok conclui; aceita responde 200 sem concluir; erro500 não conclui
 const TEN_DCS = [
   { id: 301, name: 'bnk', location: 'LT', city: 'Vilnius', continent: 'Europe' }, { id: 302, name: 'sin1', location: 'sg', city: 'Singapore', continent: 'Asia' },
   { id: 303, name: 'fast', location: 'Gb', city: 'Manchester', continent: 'Europe' }, { id: 304, name: 'mum2', location: 'IN', city: 'Mumbai 2', continent: 'Asia' },
@@ -243,6 +245,9 @@ http.createServer(async (req, res) => {
     vpsPending.delete(sub); const vm = createVm(x.it, { ...x.setup, hostname: x.setup.hostname }, sub, 'initial', false)
     return send(res, 200, { ok: true, vm: vm.id })
   }
+  if (p === '/_next_domain' && req.method === 'POST') { nextDomainPurchase = url.searchParams.get('mode') === 'ok' ? null : url.searchParams.get('mode'); return send(res, 200, { nextDomainPurchase }) }
+  if (p === '/_setup' && req.method === 'POST') { setupMode = url.searchParams.get('mode') || 'ok'; return send(res, 200, { setupMode }) }
+  if (p === '/_setup_finish' && req.method === 'POST') { const x = domains.get(url.searchParams.get('domain')); if (!x) return send(res, 404, { message: 'inexistente' }); x.status = 'active'; x.registered_at = now(); return send(res, 200, { ok: true }) }
   if (p === '/_pay' && req.method === 'POST') {
     const d = url.searchParams.get('domain'); const x = domains.get(d)
     if (x?.status === 'payment_processing') { x.status = 'pending_setup'; return send(res, 200, { ok: true }) }
@@ -514,6 +519,7 @@ http.createServer(async (req, res) => {
     if (domains.has(d) || /^ocupado/.test(label(d))) return send(res, 422, { message: 'Domain is not available.', errors: { domain: ['not available'] } })
     const order = { id: ++seq, subscription_id: `sub_${seq}`, status: 'completed', currency: 'USD', subtotal: 999, total: 999, created_at: now(), updated_at: now() }
     const l = label(d)
+    if (nextDomainPurchase === 'erro500') { nextDomainPurchase = null; domains.set(d, { id: ++seq, status: 'pending_setup', registered_at: null, verification: null, ns: [] }); purchases.set(d, (purchases.get(d) ?? 0) + 1); return send(res, 500, { message: 'Internal Server Error' }) }
     if (/^recusa/.test(l)) return send(res, 422, { message: 'Registration rejected by registry.', errors: { domain: ['rejected'] } })
     if (/^pagamento/.test(l)) { domains.set(d, { id: ++seq, status: 'payment_processing', registered_at: null, verification: null, ns: [] }); purchases.set(d, (purchases.get(d) ?? 0) + 1); return send(res, 202, { ...order, status: 'processing' }) }
     if (/^perdido/.test(l)) { await sleep(DELAY); return send(res, 504, { message: 'timeout' }) }
@@ -526,7 +532,14 @@ http.createServer(async (req, res) => {
   if (req.method === 'POST' && m) {
     stats.setupCalls++
     const d = decodeURIComponent(m[1]); seed(d); const x = domains.get(d)
+    const sb = await body(req); stats.lastSetup = { domain: d, contactKeys: Object.keys(sb.domain_contacts ?? {}).sort(), contacts: sb.domain_contacts ?? null }
     if (!x || x.status !== 'pending_setup') return send(res, 404, { message: 'Domain is not awaiting setup.' })
+    // Contrato: domain_contacts com owner_id, admin_id, tech_id e billing_id, todos perfis WHOIS existentes da conta
+    const dc = sb.domain_contacts ?? {}
+    for (const k of ['owner_id', 'admin_id', 'tech_id', 'billing_id']) if (!whois.some(w => w.id === dc[k])) { stats.setupRejected = (stats.setupRejected ?? 0) + 1; return send(res, 422, { message: 'The given data was invalid.', errors: { [`domain_contacts.${k}`]: ['invalid'] } }) }
+    if (setupMode === 'erro500') return send(res, 500, { message: 'Internal Server Error' })
+    if (setupMode === 'recusa422') return send(res, 422, { message: 'The given data was invalid.', errors: { domain_contacts: ['rejected'] } })
+    if (setupMode === 'aceita') return send(res, 200, { message: 'Request accepted' })
     x.status = 'active'; x.registered_at = now(); x.ns = ['ns1.dns-parking.com', 'ns2.dns-parking.com']
     return send(res, 200, { message: 'Request accepted' })
   }
