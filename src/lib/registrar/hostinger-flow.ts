@@ -6,7 +6,8 @@ import { getDefaultNameservers } from '@/lib/commerce/nameserver-settings'
 import { RegistrarTimeout } from './types'
 import { hostingerForDomain, registrarDomain } from './settings'
 import { selectDomainPrice } from './hostinger-catalog'
-import { deriveFixes, diagnosticLine, parseIssues, sanitizedSummary, splitIssues, type FieldMessage } from './whois-errors'
+import { diagnosticLine, sanitizedSummary, type FieldMessage } from './whois-errors'
+import { buildWhoisDetails, createWhoisAdaptive, entityTypeOf } from './whois-create'
 import { HostingerError, hostingerAdapter, type DomainDetails, type HostingerClient, type PortfolioDomain } from './hostinger'
 
 // Registo na Hostinger a partir de uma encomenda PAGA, sempre com autorização explícita de um
@@ -148,18 +149,11 @@ export type WhoisOutcome =
   | { rejected: true; fields: FieldMessage[]; general: string | null; summary: string; diag: Omit<Parameters<typeof diagnosticLine>[0], 'ref'> }
   | { temporary: true; message: string }
 
-/** Detalhes enviados (chaves de morada, código postal, país, província, telefone). O telefone segue como foi guardado; se a Hostinger pedir o
- *  indicativo à parte, a própria resposta 422 diz como (chave e valores aceites) e há UMA nova tentativa (só do perfil, sem custo). */
-function whoisDetails(o: Owner): Record<string, string> {
-  return Object.fromEntries((['first_name', 'last_name', 'company_name', 'email', 'phone', 'address', 'city', 'state', 'zip', 'country'] as const).filter(k => o[k]).map(k => [k, o[k]]))
-}
-
 /** Perfil WHOIS do titular para a extensão: 1) o que já criámos (mesmos dados); 2) um perfil EXISTENTE da conta com o mesmo titular (GET /whois,
  *  sem criar nada); 3) cria um novo. Rejeições 422 → avisos por campo; falhas temporárias → mensagem própria. Nunca compra. */
 async function ensureWhois(client: HostingerClient, profileId: string, ext: string, o: Owner, actor?: string | null, opId?: string): Promise<WhoisOutcome> {
   const tld = ext.replace(/^\./, '')
-  const details = whoisDetails(o)
-  const entity = o.company_name ? 'organization' : 'individual'
+  const details = buildWhoisDetails(o), entity = entityTypeOf(o)
   const hash = sha(JSON.stringify({ tld, entity, details }))
   const db = getPool()
   const [[c]] = await db.query("SELECT provider_contact_id FROM registrar_contacts WHERE provider = 'hostinger' AND profile_id = ? AND tld = ? AND details_hash = ?", [profileId, tld, hash]) as any
@@ -171,27 +165,19 @@ async function ensureWhois(client: HostingerClient, profileId: string, ext: stri
     const hit = existing.find(w => (w.tld ?? tld).replace(/^\./, '').toLowerCase() === tld.toLowerCase() && String(w.country ?? '').toUpperCase() === o.country && (w.entity_type ?? entity) === entity
       && normName((w.whois_details as any)?.email) === normName(o.email) && normName((w.whois_details as any)?.first_name) === normName(o.first_name) && normName((w.whois_details as any)?.last_name) === normName(o.last_name))
     if (hit?.id) { await remember(Number(hit.id)); if (opId) await event(opId, 'whois', { outcome: 'reused', message: `perfil WHOIS existente ${hit.id} reutilizado`, actor }); return { id: Number(hit.id), reused: true } }
-    let sent = { ...details }, adapted = false, issues, lastErrors: unknown = null, attemptsMade = 0
-    for (let attempt = 0; attempt < 2; attempt++) {
-      attemptsMade = attempt + 1
-      try {
-        const w = await client.createWhois({ tld, country: o.country, entity_type: entity, whois_details: sent })
-        if (!w?.id) return { temporary: true, message: 'A Hostinger não devolveu o identificador do perfil de contacto. Pode validar novamente.' }
-        await remember(Number(w.id))
-        if (opId) await event(opId, 'whois', { outcome: adapted ? 'created_adapted' : 'created', message: `perfil WHOIS ${w.id} criado${adapted ? ' (campos ajustados ao formato indicado pela API)' : ''}`, actor })
-        return { id: Number(w.id), reused: false }
-      } catch (e) {
-        if (!(e instanceof HostingerError && e.status === 422)) throw e
-        lastErrors = e.errors ?? null
-        issues = parseIssues(lastErrors ?? {})
-        const fix = attempt === 0 ? deriveFixes(issues, sent, o) : { patch: {}, notes: [] }
-        if (attempt === 0 && Object.keys(fix.patch).length) { sent = { ...sent, ...fix.patch }; adapted = true; continue }
-        break
-      }
+    const r = await createWhoisAdaptive(async body => {
+      const w = await client.createWhois(body)
+      if (!w?.id) throw { status: 599 }   // sem identificador: falha temporária
+      return w
+    }, o, tld)
+    if (r.ok) {
+      await remember(r.id)
+      if (opId) await event(opId, 'whois', { outcome: r.adapted ? 'created_adapted' : 'created', message: `perfil WHOIS ${r.id} criado${r.adapted ? ` (campos ajustados ao formato indicado pela API; tentativa ${r.attempts})` : ''}`, actor })
+      return { id: r.id, reused: false }
     }
-    const { fields, general } = splitIssues(issues ?? [], { owner: o, sent, adapted })
-    return { rejected: true, fields, general, summary: sanitizedSummary(issues ?? []), diag: { http: 422, stage: 'criar_perfil_whois', attempt: attemptsMade, adapted, errors: lastErrors, issues: issues ?? [] } }
+    return { rejected: true, fields: r.fields, general: r.general, summary: sanitizedSummary(r.issues), diag: { http: 422, stage: 'criar_perfil_whois', attempt: r.attempts, adapted: r.adapted, errors: r.errors, issues: r.issues, sent: r.sent } }
   } catch (e) {
+    if ((e as { status?: number })?.status === 599) return { temporary: true, message: 'A Hostinger não devolveu o identificador do perfil de contacto. Pode validar novamente.' }
     if (e instanceof RegistrarTimeout) return { temporary: true, message: 'A Hostinger não respondeu a tempo ao validar os dados do titular. Pode validar novamente.' }
     if (e instanceof HostingerError && (e.status === 0 || e.status >= 500 || e.status === 429)) return { temporary: true, message: `A Hostinger está indisponível neste momento (${e.status === 0 ? 'sem ligação' : `HTTP ${e.status}`}). Pode validar novamente dentro de instantes.` }
     if (e instanceof HostingerError && e.status === 401) throw new FlowError('Token da Hostinger recusado (401): verifique Integrações → Registrador.', 409)

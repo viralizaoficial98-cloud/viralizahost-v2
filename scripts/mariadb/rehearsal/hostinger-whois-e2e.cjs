@@ -52,7 +52,7 @@ const st = async () => { const s = await raw(); return { purchaseCalls: s.purcha
     const pr = await one('SELECT id FROM profiles WHERE email = ?', [email])
     await db.query('UPDATE profiles SET full_name = ?, phone = ?, country = ? WHERE id = ?', [o.name, o.phone, o.country, pr.id])
     await db.query("DELETE FROM registrar_contacts WHERE provider = 'hostinger' AND profile_id = ?", [pr.id])   // sem perfis em cache: cada cenário volta a falar com a API simulada
-    await db.query(`INSERT INTO clients (id, profile_id, address, city, state, postal_code) VALUES (UUID(), ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE address = VALUES(address), city = VALUES(city), state = VALUES(state), postal_code = VALUES(postal_code)`, [pr.id, o.address, o.city, o.state, o.zip || null])
+    await db.query(`INSERT INTO clients (id, profile_id, address, city, state, postal_code, company_name, tax_id) VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE address = VALUES(address), city = VALUES(city), state = VALUES(state), postal_code = VALUES(postal_code), company_name = VALUES(company_name), tax_id = VALUES(tax_id)`, [pr.id, o.address, o.city, o.state, o.zip || null, o.company || null, o.taxId || null])
   }
   const U = rnd()   // nomes únicos por execução: o simulador guarda perfis WHOIS entre execuções (e a reutilização esconderia o cenário)
   const AO1 = { name: `Ana${U} Silva`, phone: '+244923000001', country: 'AO', address: 'Rua Rainha Ginga', city: 'Luanda', state: 'Luanda', zip: '' }
@@ -176,7 +176,7 @@ const st = async () => { const s = await raw(); return { purchaseCalls: s.purcha
     ok(!JSON.stringify(r.json).includes('_general') && !/Individual person|Legal entity/.test(JSON.stringify(r.json)), 'a resposta não contém «_general» nem a lista de opções')
     ok((await st()).purchaseCalls === g0.purchaseCalls, 'zero chamadas de compra')
     const evG = await one("SELECT message, outcome, http_status FROM registrar_operation_events WHERE operation_id = (SELECT id FROM registrar_operations WHERE service_id = ?) AND kind = 'whois' ORDER BY created_at DESC LIMIT 1", [og.svc.id])
-    ok(evG.outcome === 'rejected_general' && Number(evG.http_status) === 422 && evG.message.includes(`ref=${refG}`) && /http=422 etapa=criar_perfil_whois tentativa=1/.test(evG.message) && /forma=whois_details:array\(1\)/.test(evG.message) && /chaves=\(geral\)\(3 opções\)/.test(evG.message), `diagnóstico seguro registado: «${evG.message.slice(0, 200)}»`)
+    ok(evG.outcome === 'rejected_general' && Number(evG.http_status) === 422 && evG.message.includes(`ref=${refG}`) && /http=422 etapa=criar_perfil_whois tentativa=1/.test(evG.message) && /forma=whois_details:array\(1\)/.test(evG.message) && /chaves=\(geral\)\[.*3 opções\]/.test(evG.message), `diagnóstico seguro registado: «${evG.message.slice(0, 200)}»`)
     ok(!/Individual person|Legal entity|ana|@/.test(evG.message.replace('cliente1@ensaio.test', '')), 'o diagnóstico não inclui valores pessoais nem a lista de opções')
     ok(/Referência: /.test((await one('SELECT message FROM registrar_operations WHERE service_id = ?', [og.svc.id])).message), 'o pedido fica «Pendente de revisão» com a referência')
     r = await hst('purchase', og.svc.id, { confirmToken: (await pv(og.svc.id)).confirmToken ?? 'x' })
@@ -188,6 +188,41 @@ const st = async () => { const s = await raw(); return { purchaseCalls: s.purcha
     const evE = await one("SELECT message FROM registrar_operation_events WHERE operation_id = (SELECT id FROM registrar_operations WHERE service_id = ?) AND kind = 'whois' ORDER BY created_at DESC LIMIT 1", [og.svc.id])
     ok(/forma=sem errors/.test(evE.message), 'o diagnóstico indica que a Hostinger não enviou `errors`')
     ok((await st()).purchaseCalls === g0.purchaseCalls, 'zero compras em todas as rejeições gerais')
+
+    // ── 5c. A resposta REAL da Hostinger (VH-ORD-202612-0002/a025f2): errors.whois_details = cinco mensagens, uma por chave ──
+    console.log('\n5c. Resposta real: country_code, «country» não permitido, indicativo, telefone local e organização → perfil aceite, 0 compras; registo com 1 compra')
+    await mode('joi')
+    // titular da encomenda real (dados FICTÍCIOS equivalentes): empresa, Angola/Luanda, morada sem número de porta, código postal «000»
+    await setOwner('cliente1@ensaio.test', { name: `Viraliza${U} Host`, phone: '+244923000011', country: 'AO', address: 'Luanda casa 54', city: 'Luanda', state: 'Luanda', zip: '000', company: 'VIRALIZA' })
+    const orl = await order(c1, 'real'); const rl0 = await st(); const sRaw0 = await raw()
+    r = await hst('validate', orl.svc.id)
+    ok(r.json.ok === true && r.json.stage === 'ok' && r.json.purchaseSent === false && /Nenhum pedido de compra foi enviado/.test(r.json.message), `validação: «${r.json.message}»`, JSON.stringify(r.json))
+    let rr = await st(); const sRaw = await raw()
+    ok(rr.purchaseCalls === rl0.purchaseCalls, 'zero chamadas de compra na validação')
+    ok(rr.whoisCalls - rl0.whoisCalls >= 2 && rr.whoisCalls - rl0.whoisCalls <= 3 && rr.whoisCreated === rl0.whoisCreated + 1, `perfil criado após ${rr.whoisCalls - rl0.whoisCalls} chamadas (1.ª recusada com 4-5 mensagens; as seguintes com o que a API pediu)`)
+    const lw = sRaw.lastWhois
+    ok(lw.country_code === 'AO' && !('country' in lw), `country_code = AO enviado e «country» retirado (chaves: ${(sRaw.lastWhoisKeys ?? []).join(',')})`)
+    ok(lw.phone_country_code === '244' && lw.phone === '923000011', 'indicativo (244) e número local (923000011) enviados à parte')
+    ok(lw.organization === 'VIRALIZA' && lw.company_name === 'VIRALIZA' && lw.zip === '000' && lw.address === 'Luanda casa 54' && lw.state === 'Luanda' && lw.city === 'Luanda', 'organização, código postal, morada, cidade e província guardados seguem inalterados (nada inventado)')
+    const evR = await all("SELECT outcome, message FROM registrar_operation_events WHERE operation_id = (SELECT id FROM registrar_operations WHERE service_id = ?) AND kind = 'whois' ORDER BY created_at", [orl.svc.id])
+    ok(evR.some(e => e.outcome === 'created_adapted' && /tentativa [23]/.test(e.message)), `evento: «${evR.map(e => e.message).join(' | ').slice(0, 160)}»`)
+    ok(!/923000011|Seychelles|@/.test(JSON.stringify(evR)), 'os registos não contêm o telefone, e-mails nem listas')
+    p = await pv(orl.svc.id); ok(p.next === 'purchase' && p.confirmToken, `pronto para confirmar (${p.next})`)
+    const rb = (await st()).purchaseCalls
+    const [d1, d2] = await Promise.all([hst('purchase', orl.svc.id, { confirmToken: p.confirmToken }), hst('purchase', orl.svc.id, { confirmToken: p.confirmToken })])
+    rr = await st()
+    ok(rr.purchaseCalls === rb + 1 && rr.purchases[orl.domain] === 1, `duplo clique no registo → uma só chamada de compra (${rr.purchaseCalls - rb})`)
+    ok([d1, d2].some(z => z.json?.outcome === 'registered'), 'registado com a confirmação da Hostinger')
+    const sl = await one('SELECT provisioning_status, activation_source FROM services WHERE id = ?', [orl.svc.id]); ok(sl.provisioning_status === 'active' && sl.activation_source === 'registrar', 'domínio associado à encomenda')
+    r = await hst('purchase', orl.svc.id, { confirmToken: p.confirmToken }); ok(r.json.ok === false && (await st()).purchaseCalls === rb + 1, 'repetir depois de registado → nenhuma compra nova')
+    // dado que o titular NÃO tem: junto do campo, sem inventar
+    await mode('joivat'); await setOwner('cliente1@ensaio.test', { name: `ViralizaN${U} Host`, phone: '+244923000011', country: 'AO', address: 'Luanda casa 54', city: 'Luanda', state: 'Luanda', zip: '000', company: 'VIRALIZA' }) // limpa perfis em cache
+    const ovat = await order(c1, 'nif'); const v0 = await st()
+    r = await hst('validate', ovat.svc.id)
+    ok(r.json.ok === false && r.json.general !== true && r.json.fields.length === 1 && r.json.fields[0].field === 'tax_id' && /NIF — Campo obrigatório/.test(r.json.fields[0].message), `a Hostinger exige um dado que o titular não tem → erro junto do campo: «${r.json.fields?.[0]?.message}»`)
+    ok((await st()).purchaseCalls === v0.purchaseCalls && (await one('SELECT COALESCE(tax_id, \'\') t FROM clients WHERE profile_id = (SELECT id FROM profiles WHERE email = \'cliente1@ensaio.test\')')).t === '', 'zero compras e o NIF não foi inventado')
+    await hst('owner', ovat.svc.id, { owner: { tax_id: '5417000011' } }); r = await hst('validate', ovat.svc.id)
+    ok(r.json.ok === true && (await raw()).lastWhois.vat_number === '5417000011', 'depois de o administrador indicar o NIF real do titular, a validação é aceite')
 
     // ── 6. Interface ──
     console.log('\n6. Interface: erros por campo, foco, dados preservados (desktop e iPhone)')
@@ -265,7 +300,7 @@ const st = async () => { const s = await raw(); return { purchaseCalls: s.purcha
     await mode('default').catch(() => {})
     for (const [email, s] of [['cliente1@ensaio.test', s1], ['cliente2@ensaio.test', s2]]) {
       await db.query('UPDATE profiles SET full_name = ?, phone = ?, country = ? WHERE email = ?', [s.p.full_name, s.p.phone, s.p.country, email]).catch(() => {})
-      if (s.c) await db.query('UPDATE clients SET address = ?, city = ?, state = ?, postal_code = ? WHERE profile_id = ?', [s.c.address, s.c.city, s.c.state, s.c.postal_code, s.p.id]).catch(() => {})
+      if (s.c) await db.query('UPDATE clients SET address = ?, city = ?, state = ?, postal_code = ?, company_name = ?, tax_id = ? WHERE profile_id = ?', [s.c.address, s.c.city, s.c.state, s.c.postal_code, s.c.company_name, s.c.tax_id, s.p.id]).catch(() => {})
       else await db.query('DELETE FROM clients WHERE profile_id = ?', [s.p.id]).catch(() => {})
     }
     await db.query('UPDATE registrar_settings SET provider = ?, mode = ?, enabled = ?, extensions = ?, api_url = ?, username = ?, secret_enc = ? WHERE id = 1', [regBefore.provider, regBefore.mode, regBefore.enabled, typeof regBefore.extensions === 'string' ? regBefore.extensions : JSON.stringify(regBefore.extensions), regBefore.api_url, regBefore.username, regBefore.secret_enc]).catch(() => {})

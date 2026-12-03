@@ -236,7 +236,7 @@ http.createServer(async (req, res) => {
   if (p === '/_whois' && req.method === 'POST') { whoisMode = new URL(req.url, 'http://x').searchParams.get('mode') || 'default'; return send(res, 200, { whoisMode }) }
   if (p === '/_whois_clear' && req.method === 'POST') { whois.length = 0; return send(res, 200, { ok: true }) }
   if (p === '/_whois_seed' && req.method === 'POST') { const b = await body(req); const prof = { id: ++seq, tld: b.tld, country: b.country, entity_type: b.entity_type ?? 'individual', is_default: false, whois_details: b.whois_details ?? {} }; whois.push(prof); return send(res, 200, prof) }
-  if (p === '/_stats') return send(res, 200, { ...stats, purchases: Object.fromEntries(purchases), whois: whois.length, vpsPurchases: Object.fromEntries(vpsPurchases) })
+  if (p === '/_stats') return send(res, 200, { ...stats, purchases: Object.fromEntries(purchases), whois: whois.length, lastWhoisKeys: stats.lastWhoisKeys ?? null, lastWhois: stats.lastWhois ?? null, vpsPurchases: Object.fromEntries(vpsPurchases) })
   if (p === '/_vps_pay' && req.method === 'POST') {
     const sub = url.searchParams.get('subscription'); const x = vpsPending.get(sub)
     if (!x) return send(res, 404, { message: 'sem pagamento pendente' })
@@ -452,6 +452,22 @@ http.createServer(async (req, res) => {
     const b = await body(req); const w = b.whois_details ?? {}
     if (whoisMode === 'temp') return send(res, 503, { message: 'Service temporarily unavailable.' })
     const errors = {}
+    // Hostinger REAL (ref. VH-ORD-202612-0002/a025f2): errors.whois_details = LISTA de mensagens estilo Joi, uma por chave. joi: country_code (ISO2) em vez de
+    // country, «country» não permitido, indicativo à parte, telefone local, «organization» para empresas. joivat: além disso exige vat_number (NIF).
+    if (whoisMode === 'joi' || whoisMode === 'joivat') {
+      stats.lastWhoisKeys = Object.keys(w); stats.lastWhois = { ...w }
+      const m = []
+      if (!/^[A-Z]{2}$/.test(String(w.country_code ?? ''))) m.push('"country_code" must be country')
+      if ('country' in w) m.push('"country" is not allowed')
+      if (!w.phone_country_code || !CODE_LIST.includes(`"${w.phone_country_code}" - `)) m.push(`"phone_country_code" must be one of: ${CODE_LIST}`)
+      if (!/^\d{6,12}$/.test(String(w.phone ?? ''))) m.push(`"phone" with value "${w.phone ?? ''}" fails to match the required pattern: /^[0-9]{6,12}$/`)
+      if (b.entity_type === 'organization' && !w.organization) m.push('"organization" is required')
+      if (whoisMode === 'joivat' && !w.vat_number) m.push('"vat_number" is required')
+      if (m.length) return send(res, 422, { message: 'The given data was invalid. (and ' + (m.length - 1) + ' more errors)', errors: { whois_details: m }, correlation_id: 'ensaio-joi' })
+      const prof = { id: ++seq, tld: b.tld, country: b.country, entity_type: b.entity_type, is_default: false, whois_details: w }
+      whois.push(prof); stats.whoisCreated++
+      return send(res, 200, prof)
+    }
     // Rejeições GERAIS (sem campo): errors.whois_details é uma mensagem (com opções enumeradas) em vez de chaves por campo — o caso de produção que
     // produzia «Campo _general». general: só geral; generalmixed: geral + zip; empty: 422 sem `errors`.
     if (whoisMode === 'general' || whoisMode === 'generalmixed') {
