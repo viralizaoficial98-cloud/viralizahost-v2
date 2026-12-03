@@ -18,7 +18,7 @@ Fonte: SDK oficial `github.com/hostinger/api-python-sdk`, pasta `docs/` (Domains
 | Preços | `GET /api/billing/v1/catalog?name=.COM*` → `prices[]: id, currency, price, first_period_price, period, period_unit` (cêntimos) | Sim; o filtro é por prefixo (ver «Selecção do produto e do preço») | Produto pela extensão exacta e um só preço do período; caso contrário, revisão manual |
 | Comprar e registar | `POST /api/domains/v1/portfolio` `{domain, item_id, payment_method_id?, domain_contacts{owner_id,admin_id,billing_id,tech_id}, additional_details?, coupons?}` → encomenda `{id, status, currency, subtotal, total}` | Sim | Só a partir do diálogo «Registar na Hostinger». Sem `payment_method_id`, a Hostinger usa o método predefinido; a ViralizaHost envia o id do método predefinido mostrado ao administrador |
 | Pagamento pendente | Resposta **HTTP 202**: o pagamento está em processamento e o domínio **não** foi registado | Sim | Estado «Pagamento ao fornecedor pendente». Só é possível consultar, nunca comprar de novo |
-| Concluir registo já pago | `POST /api/domains/v1/portfolio/{domain}/setup` `{domain_contacts?, additional_details?}`. Sem nova encomenda nem pagamento | Sim | «Concluir registo (sem nova compra)» |
+| Concluir registo já pago | `POST /api/domains/v1/portfolio/{domain}/setup` `{domain_contacts?, additional_details?}`. Sem nova encomenda nem pagamento | Sim | «Concluir registo na Hostinger» |
 | Nameservers | `PUT /api/domains/v1/portfolio/{domain}/nameservers` `{ns1, ns2, ns3?, ns4?}` | Sim | Aplicados depois de registado (a compra não aceita nameservers) |
 | Contactos do titular | `POST /api/domains/v1/whois` `{tld, country, entity_type, whois_details, tld_details?}` → `{id}`. As chaves exigidas dependem da extensão e do país; um 422 lista as que faltam em `errors.whois_details` | Sim (as chaves por extensão não estão documentadas) | Perfil criado uma vez por titular e extensão. Um 422 pede a correcção antes de qualquer compra |
 | Método de pagamento | `GET /api/billing/v1/payment-methods` → `id, name, identifier, is_default, is_expired, is_suspended` | Sim | Só o rótulo (ex.: «Visa **** 4242»). O cartão fica na Hostinger |
@@ -230,3 +230,17 @@ A Hostinger devolve `errors.whois_details` como lista de mensagens, uma por chav
 (nunca «geral») e o pedido é refeito até 3 vezes, **só a criação do perfil (sem custo, sem compra)**, com os dados guardados do titular: `country` → `country_code`,
 indicativo e número local em chaves separadas (`phone_cc`, `phone_number`), `zip_general`, `state_ao`, `organization`. Uma chave sem equivalente guardado (ex.: NIF) não é inventada:
 o pedido pára e indica o campo. Um perfil já existente do mesmo titular (extensão, país, tipo, e-mail e nome) é reutilizado em vez de criar outro.
+
+## Concluir registo na Hostinger (assinatura existente)
+
+Quando a compra devolve erro/timeout mas a Hostinger já criou a assinatura (o domínio está no portefólio e ainda não está registado), o painel
+(Pedidos → Encomendas → «Registar na Hostinger») passa a oferecer **«Concluir registo na Hostinger»**, que usa a operação oficial
+`POST /api/domains/v1/portfolio/{domain}/setup` com `domain_contacts` explícitos (`owner_id`, `admin_id`, `tech_id`, `billing_id`). Não cria nova compra.
+
+- **Antes de propor o passo:** consulta `GET /portfolio/{domínio}` e `GET /portfolio`. Se o domínio já está registado → «Associar»; se aguarda verificação ou o pedido
+  de conclusão já foi enviado → só «Consultar estado»; se aguarda configuração → «Concluir registo».
+- **Perfil WHOIS ↔ titular:** o perfil usado (indicado, em cache ou existente na conta) tem de corresponder ao titular da encomenda (nome, apelido, e-mail, país, tipo e,
+  nas empresas, o nome da empresa). O painel mostra esse titular e o perfil; um perfil incompatível ou inexistente bloqueia o setup (nada é enviado). Sem perfil, cria-se um (sem custo).
+- **Compra bloqueada** enquanto existir a assinatura ou o resultado do pedido anterior estiver por confirmar.
+- **Um só pedido:** o setup é reservado atomicamente (duplo clique, dois separadores). Resposta inconclusiva (5xx/timeout) → «conclusão pedida — por confirmar»: não é repetido, só se consulta.
+- **«Registado» só com confirmação** da Hostinger (nova consulta depois do setup). Ensaio: `scripts/mariadb/rehearsal/hostinger-setup-e2e.mjs`.

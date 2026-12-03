@@ -173,7 +173,11 @@ try {
   r = await hst('reconcile', pay.svc.id)
   ok(r.json?.outcome === 'awaiting_setup', 'pagamento concluído → pago, a aguardar configuração')
   const setupBefore = (await stats()).setupCalls
+  p = await pv(pay.svc.id)
+  ok(p?.next === 'setup' && !!p.confirmToken, 'pago e a aguardar configuração → «Concluir registo na Hostinger» com confirmação')
   r = await hst('setup', pay.svc.id)
+  ok(r.json?.outcome === 'changed' && (await stats()).setupCalls === setupBefore, 'sem o token de confirmação o setup não é enviado')
+  r = await hst('setup', pay.svc.id, { confirmToken: p.confirmToken })
   st = await stats()
   ok(r.json?.outcome === 'registered' && st.setupCalls === setupBefore + 1 && st.purchases[pay.domain] === 1, 'concluir registo usa /setup (sem nova compra) → registado')
 
@@ -184,7 +188,7 @@ try {
   const pBefore = (await stats()).purchaseCalls
   p = await pv(old.svc.id)
   ok(p?.next === 'setup' && !p.operation, `domínio já pago na conta Hostinger → «Concluir registo» (${p?.next})`)
-  r = await hst('setup', old.svc.id)
+  r = await hst('setup', old.svc.id, { confirmToken: p.confirmToken })
   ok(r.json?.outcome === 'registered' && (await stats()).purchaseCalls === pBefore, 'encomenda antiga recuperada sem nova compra')
   const reg2 = await order(c1, 'livre', { rename: 'antigo' })
   p = await pv(reg2.svc.id)
@@ -200,7 +204,7 @@ try {
   ok(r.json?.outcome === 'unknown', 'timeout → inconclusivo (não registado, não falhado)')
   p = await pv(slow.svc.id)
   r = await hst('purchase', slow.svc.id, { confirmToken: p.confirmToken ?? 'x' })
-  ok(p?.next === 'reconcile' && r.json?.ok === false, 'nova compra impedida: é obrigatório consultar primeiro')
+  ok(['reconcile', 'link'].includes(p?.next) && r.json?.ok === false, `nova compra impedida: só consultar/associar (a Hostinger já mostra o domínio: ${p?.next})`)
   await sleep(2500)
   r = await hst('reconcile', slow.svc.id)
   ok(r.json?.outcome === 'registered' && (await stats()).purchases[slow.domain] === 1, 'consulta encontra o domínio registado → associa, sem segunda compra')
