@@ -21,6 +21,7 @@ const VERIFY_CLIENT: Record<string, string> = {
   manual_review: 'O fornecedor está a rever a encomenda. Não precisa de fazer nada.',
 }
 const DNS_CLIENT: Record<string, string> = {
+  awaiting_destination: 'A nossa equipa está a finalizar a configuração do DNS.',
   waiting_hosting: 'A aguardar a criação do alojamento, que prepara o DNS.',
   applying_ns: 'A aplicar os nameservers escolhidos.',
   zone_created: 'DNS criado: a confirmar nos servidores.',

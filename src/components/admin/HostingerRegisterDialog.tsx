@@ -23,7 +23,7 @@ interface Delivery {
   stage: string; stageLabel: string; statusLine: string; registered: boolean
   checks: { key: string; label: string; ok: boolean; blocking: boolean; detail: string }[]; blockers: string[]
   nextAction: { kind: 'approve' | 'resume_dns' | 'none'; label: string; hint: string }
-  dns: { modeLabel: string | null; stage: string | null; status: string | null; detail: string | null; checkedAt: string | null }
+  dns: { modeLabel: string | null; stage: string | null; status: string | null; detail: string | null; needsDestination: boolean; destination: string | null; checkedAt: string | null }
   lastResponse: string | null; history: { kind: string; outcome: string | null; message: string | null; at: string }[]
 }
 interface FieldMsg { field: string; key: string; message: string; options?: { value: string; label: string }[] }
@@ -37,6 +37,7 @@ export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: str
   const [p, setP] = useState<Preview | null>(null)
   const [delivery, setDelivery] = useState<Delivery | null>(null)
   const [approve, setApprove] = useState(false)
+  const [destIp, setDestIp] = useState('')
   const [labels, setLabels] = useState<Record<string, string>>({})
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
@@ -192,7 +193,12 @@ export function HostingerRegisterDialog({ serviceId, onClose }: { serviceId: str
                       <button disabled={!approve || !!busy} onClick={() => act('deliver', { confirmToken: p.confirmToken })} className={`${btn} bg-[#0B0B0D] text-white`} data-testid="delivery-approve">{busy === 'deliver' && <Loader2 size={14} className="animate-spin" />} {delivery.nextAction.label}</button>
                     </div>
                   )}
-                  {delivery.nextAction.kind === 'resume_dns' && <button disabled={!!busy} onClick={() => act('resume_dns')} className={`${btn} bg-[#F5B700] text-black`} data-testid="delivery-resume-dns">{busy === 'resume_dns' && <Loader2 size={14} className="animate-spin" />} {delivery.nextAction.label}</button>}
+                  {delivery.nextAction.kind === 'resume_dns' && delivery.dns.needsDestination && (
+                    <label className="block text-xs" data-testid="delivery-destination">Destino do site e e-mail (IPv4 público do servidor de alojamento)
+                      <input value={destIp} onChange={e => setDestIp(e.target.value)} inputMode="decimal" placeholder="ex.: 203.0.113.10" className="mt-1 block w-full sm:w-64 border border-[#E2E8F0] rounded-lg px-2 py-1.5 font-mono text-sm" data-testid="delivery-destination-ip" />
+                    </label>
+                  )}
+                  {delivery.nextAction.kind === 'resume_dns' && <button disabled={!!busy || (delivery.dns.needsDestination && !destIp.trim())} onClick={() => act('resume_dns', destIp.trim() ? { destinationIp: destIp.trim() } : {})} className={`${btn} bg-[#F5B700] text-black`} data-testid="delivery-resume-dns">{busy === 'resume_dns' && <Loader2 size={14} className="animate-spin" />} {delivery.nextAction.label}</button>}
                   {delivery.history.length > 0 && (
                     <details className="text-xs" data-testid="delivery-history"><summary className="cursor-pointer font-semibold">Histórico ({delivery.history.length})</summary>
                       <ul className="mt-1 space-y-0.5">{delivery.history.map((h, i) => <li key={i}>{new Date(h.at).toLocaleString('pt-PT')} · {h.kind}{h.outcome ? ` (${h.outcome})` : ''}{h.message ? ` — ${h.message}` : ''}</li>)}</ul>

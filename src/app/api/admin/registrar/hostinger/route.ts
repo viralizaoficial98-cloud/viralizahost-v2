@@ -26,7 +26,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   let adminId: string
   try { adminId = await requireAdminRole() } catch { return NextResponse.json({ error: 'Unauthorized' }, { status: 401 }) }
-  const b = await req.json().catch(() => ({})) as { action?: string; serviceId?: string; confirmToken?: string; note?: string; whoisId?: number; owner?: Record<string, string> }
+  const b = await req.json().catch(() => ({})) as { action?: string; serviceId?: string; confirmToken?: string; note?: string; whoisId?: number; owner?: Record<string, string>; destinationIp?: string }
   const serviceId = String(b.serviceId ?? '')
   const log = (d: string) => getPool().query("INSERT INTO activity_logs (id, profile_id, action, entity_type, entity_id, description) VALUES (UUID(), ?, 'update', 'service', ?, ?)", [adminId, serviceId, `hostinger ${b.action}: ${d}`.slice(0, 500)]).catch(() => {})
   try {
@@ -39,8 +39,8 @@ export async function POST(req: NextRequest) {
       case 'nameservers': r = await applyNameservers(serviceId, adminId); break
       case 'release': r = await releaseAfterReview(serviceId, String(b.note ?? ''), adminId); break
       case 'dns': { const d = await checkDns(serviceId); r = { ok: d.status === 'confirmed', outcome: d.status, message: d.status === 'confirmed' ? 'Delegação DNS confirmada.' : `DNS pendente${d.found.length ? ` (responde: ${d.found.join(', ')})` : ''}.` }; break }
-      case 'deliver': r = await deliver(serviceId, String(b.confirmToken ?? ''), adminId, Number(b.whoisId) || null); break
-      case 'resume_dns': r = await resumeDns(serviceId, adminId); break
+      case 'deliver': r = await deliver(serviceId, String(b.confirmToken ?? ''), adminId, Number(b.whoisId) || null, b.destinationIp ? String(b.destinationIp) : null); break
+      case 'resume_dns': r = await resumeDns(serviceId, adminId, b.destinationIp ? String(b.destinationIp) : null); break
       case 'validate': r = await validateOwner(serviceId, adminId); break
       case 'owner': await saveOwner(serviceId, b.owner ?? {}, adminId); r = { ok: true, outcome: 'saved', message: 'Dados do titular guardados.' }; break
       default: return NextResponse.json({ error: 'Acção inválida.' }, { status: 400 })

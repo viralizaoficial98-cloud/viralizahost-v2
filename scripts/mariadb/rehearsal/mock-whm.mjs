@@ -28,7 +28,8 @@ const TOKEN = process.env.MOCK_WHM_TOKEN || 'token-de-ensaio'
 const now = Math.floor(Date.now() / 1000)
 // ── Zonas DNS e servidores autoritativos (ns1 → UDP 12053, ns2 → UDP 12054): SOA se a zona existe, REFUSED se não ──
 const zones = new Map()                 // domínio → { ip|null, createdAt }
-const counters = { adddns: 0, createacct: 0, dumpzone: 0 }
+const counters = { adddns: 0, adddnsNoIp: 0, createacct: 0, dumpzone: 0 }
+let slowZoneMs = 0   // /_slowzone?ms=: o adddns demora (simula uma operação lenta para o ensaio do bloqueio)
 const dnsMode = { ns1: 'ok', ns2: 'ok' } // ok | refuse (recusa mesmo com zona) | drop (sem resposta)
 let failZoneOnce = new Set()             // domínios cujo PRÓXIMO adddns cria a zona mas responde com erro (falha após a criação)
 for (const [ns, port] of [['ns1', Number(process.env.MOCK_DNS_NS1_PORT || 12053)], ['ns2', Number(process.env.MOCK_DNS_NS2_PORT || 12054)]]) {
@@ -85,6 +86,7 @@ async function handle(req, res, raw) {
   const send = (body, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)) }
   // Controlos de ensaio (sem autenticação): /json-api/_zones, _zones_clear, _dns?ns1=…&ns2=…, _failzone?domain=, _zone_add?domain=, _zone_del?domain=
   if (fn === '_zones') return send({ zones: [...zones.keys()], counters, dnsMode })
+  if (fn === '_slowzone') { slowZoneMs = Number(q.ms || 0); return send({ slowZoneMs }) }
   if (fn === '_dns') { for (const k of ['ns1', 'ns2']) if (q[k]) dnsMode[k] = q[k]; return send({ dnsMode }) }
   if (fn === '_failzone') { failZoneOnce.add(q.domain); return send({ ok: true }) }
   if (fn === '_zone_add') { zones.set(q.domain, { ip: null, createdAt: Date.now() }); return send({ ok: true }) }
@@ -137,7 +139,10 @@ async function handle(req, res, raw) {
     }
     case 'adddns': {
       counters.adddns++
+      if (slowZoneMs) await new Promise(r => setTimeout(r, slowZoneMs))
       if (!q.domain) return send(fail('domain is required'))
+      // Contrato assumido do adddns (docs cPanel): `ip` é obrigatório. A aplicação não deve chegar aqui sem destino.
+      if (!q.ip) { counters.adddnsNoIp++; return send(fail('The "ip" parameter is required.')) }
       if (zones.has(q.domain)) return send(fail(`The zone ${q.domain} already exists.`))
       zones.set(q.domain, { ip: q.ip || null, createdAt: Date.now() })
       if (failZoneOnce.delete(q.domain)) return send(fail('Simulated failure after zone creation'), 500)   // a zona FOI criada, a resposta falha

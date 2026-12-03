@@ -24,7 +24,7 @@ export interface Delivery {
   registered: boolean
   checks: DeliveryCheck[]; blockers: string[]
   nextAction: { kind: 'approve' | 'resume_dns' | 'none'; label: string; hint: string }
-  dns: { mode: DnsMode | null; modeLabel: string | null; stage: string | null; status: 'pending' | 'confirmed' | 'failed' | null; detail: string | null; checkedAt: string | null }
+  dns: { mode: DnsMode | null; modeLabel: string | null; stage: string | null; status: 'pending' | 'confirmed' | 'failed' | null; detail: string | null; needsDestination: boolean; destination: string | null; checkedAt: string | null }
   lastResponse: string | null
   history: { kind: string; outcome: string | null; message: string | null; at: string }[]
 }
@@ -50,6 +50,30 @@ async function hostingTarget(s: any): Promise<string | null> {
   return ha?.ip_address ?? null
 }
 
+/** IPv4 público indicado pelo administrador para o adddns (o WHM exige um endereço para os registos A). Nunca se inventa um. */
+export function validDestinationIp(raw: string): string | null {
+  const ip = String(raw ?? '').trim()
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip)
+  if (!m) return null
+  const o = m.slice(1).map(Number)
+  if (o.some(n => n > 255 || (m[o.indexOf(n) + 1].length > 1 && m[o.indexOf(n) + 1].startsWith('0')))) return null
+  const [a, b] = o
+  if (a === 0 || a === 10 || a === 127 || a >= 224 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)) return null
+  return ip
+}
+export async function setDestination(serviceId: string, rawIp: string, adminId: string | null) {
+  const ip = validDestinationIp(rawIp)
+  if (!ip) throw new FlowError('O destino tem de ser um endereço IPv4 público válido (por exemplo, o IP do servidor de alojamento).', 400, { code: 'invalid_destination' })
+  const op = await getOperation(serviceId)
+  if (!op) throw new FlowError('Ainda não há operação de registo para este domínio.', 409)
+  await setOp(op.id, { dns_target_ip: ip })
+  await event(op.id, 'dns', { outcome: 'destination_set', message: `Destino do DNS definido: ${ip}`, actor: adminId })
+}
+async function destinationFor(s: any, opId: string): Promise<string | null> {
+  const [[o]] = await getPool().query('SELECT dns_target_ip FROM registrar_operations WHERE id = ?', [opId]) as any
+  return o?.dns_target_ip ?? await hostingTarget(s)
+}
+
 /* ───────────── Vista da entrega (painel) ───────────── */
 
 const STAGE_LABEL: Record<string, string> = {
@@ -57,7 +81,7 @@ const STAGE_LABEL: Record<string, string> = {
   registered_dns: 'Domínio registado · DNS pendente', delivered: 'Entregue',
 }
 const DNS_STAGE_LABEL: Record<string, string> = {
-  waiting_hosting: 'A aguardar o alojamento (o WHM cria a zona)', applying_ns: 'A aplicar nameservers', zone_missing: 'Zona em falta', zone_created: 'Zona criada, a verificar',
+  awaiting_destination: 'A aguardar um destino (IP) para criar a zona', waiting_hosting: 'A aguardar o alojamento (o WHM cria a zona)', applying_ns: 'A aplicar nameservers', zone_missing: 'Zona em falta', zone_created: 'Zona criada, a verificar',
   propagating: 'Propagação pendente', refused: 'Servidores recusam a zona', wrong_delegation: 'Delegação aponta para outros servidores', unreachable: 'Servidores sem resposta',
   confirmed: 'DNS activo', external_confirmed: 'Delegação confirmada (DNS externo)', failed: 'Falha na configuração do DNS',
 }
@@ -93,7 +117,7 @@ export async function deliveryView(serviceId: string, p?: Preview): Promise<Deli
     : op && ['submitted', 'unknown'].includes(op.status) ? 'unconfirmed' : 'not_approved'
   const canApprove = ['purchase', 'setup', 'link', 'reconcile'].includes(pv.next) && s.payment_status === 'paid' && !registered && (pv.next !== 'purchase' || blockers.length === 0) && (pv.next !== 'setup' || blockers.length === 0)
   const nextAction: Delivery['nextAction'] = registered
-    ? (dnsOk ? { kind: 'none', label: '', hint: 'Entrega concluída.' } : { kind: 'resume_dns', label: 'Retomar configuração DNS', hint: 'Só repete a configuração do DNS: nunca repete a compra nem o registo.' })
+    ? (dnsOk ? { kind: 'none', label: '', hint: 'Entrega concluída.' } : { kind: 'resume_dns', label: 'Retomar configuração DNS', hint: op?.dns_stage === 'awaiting_destination' ? 'Indique o IP público do servidor de alojamento (destino do site e e-mail) e retome: só o DNS é repetido, nunca a compra nem o registo.' : 'Só repete a configuração do DNS: nunca repete a compra nem o registo.' })
     : canApprove ? { kind: 'approve', label: 'Aprovar e entregar domínio', hint: pv.next === 'purchase' ? 'Envia um único pedido de compra à Hostinger e configura o DNS.' : pv.next === 'setup' ? 'Conclui o registo da assinatura existente (sem nova compra) e configura o DNS.' : pv.next === 'link' ? 'Associa o domínio já registado e configura o DNS (sem compra).' : 'Consulta a Hostinger antes de qualquer nova tentativa (sem nova compra).' }
       : { kind: 'none', label: '', hint: blockers[0] ?? 'Sem ação disponível.' }
   const [evs] = await getPool().query("SELECT kind, outcome, message, created_at FROM registrar_operation_events WHERE operation_id = ? ORDER BY created_at DESC LIMIT 25", [op?.id ?? '']) as any
@@ -102,7 +126,7 @@ export async function deliveryView(serviceId: string, p?: Preview): Promise<Deli
     statusLine: registered ? (dnsOk ? 'Domínio registado · DNS activo' : 'Domínio registado · DNS pendente') : STAGE_LABEL[stage],
     checks, blockers, nextAction,
     dns: { mode: (op?.dns_mode ?? ctx?.mode ?? null) as DnsMode | null, modeLabel: (op?.dns_mode ?? ctx?.mode) ? MODE_LABEL[(op?.dns_mode ?? ctx?.mode) as DnsMode] : null, stage: op?.dns_stage ?? null,
-      status: !registered ? null : dnsOk ? 'confirmed' : op?.dns_stage === 'failed' ? 'failed' : 'pending', detail: op?.dns_detail ?? (op?.dns_stage ? DNS_STAGE_LABEL[op.dns_stage] : null), checkedAt: op?.dns_checked_at ? new Date(op.dns_checked_at).toISOString() : null },
+      status: !registered ? null : dnsOk ? 'confirmed' : op?.dns_stage === 'failed' ? 'failed' : 'pending', detail: op?.dns_detail ?? (op?.dns_stage ? DNS_STAGE_LABEL[op.dns_stage] : null), needsDestination: op?.dns_stage === 'awaiting_destination', destination: op?.dns_target_ip ?? null, checkedAt: op?.dns_checked_at ? new Date(op.dns_checked_at).toISOString() : null },
     lastResponse: (() => { const m = op?.last_response ?? op?.message; return m == null ? null : String(m).replace(/\s+(forma|chaves)=\S*(\[[^\]]*\])?/g, '').replace(/_general/g, 'geral').slice(0, 400) })(),
     history: (evs ?? []).map((e: any) => ({ kind: e.kind, outcome: e.outcome == null ? null : String(e.outcome).replace(/_general/g, '_geral'), message: e.message == null ? null : String(e.message).replace(/\s+(forma|chaves)=\S*(\[[^\]]*\])?/g, '').replace(/_general/g, 'geral').slice(0, 400), at: new Date(e.created_at).toISOString() })),
   }
@@ -113,7 +137,8 @@ export async function deliveryView(serviceId: string, p?: Preview): Promise<Deli
 const stageOf = (opId: string, delivery_stage: string) => setOp(opId, { delivery_stage })
 const note = (opId: string, last: string) => setOp(opId, { last_response: clean(last).slice(0, 480) })
 
-export async function deliver(serviceId: string, confirmToken: string, adminId: string, whoisId?: number | null): Promise<DeliverResult> {
+export async function deliver(serviceId: string, confirmToken: string, adminId: string, whoisId?: number | null, destinationIp?: string | null): Promise<DeliverResult> {
+  if (destinationIp && !validDestinationIp(destinationIp)) throw new FlowError('O destino tem de ser um endereço IPv4 público válido. Nada foi enviado.', 400, { code: 'invalid_destination' })
   const s = await loadService(serviceId)
   if (s.service_type !== 'domain') throw new FlowError('Só os serviços de domínio têm entrega automatizada.', 400)
   if (s.payment_status !== 'paid') throw new FlowError('Pagamento do cliente por validar: nada é comprado.', 409)
@@ -166,6 +191,7 @@ export async function deliver(serviceId: string, confirmToken: string, adminId: 
   if (after?.status !== 'succeeded') return await done(last ?? { ok: false, outcome: 'pending', message: 'O registo ainda não está confirmado pela Hostinger. Consulte mais tarde.' })
   steps.push('Registo confirmado pela Hostinger')
   await stageOf(op.id, 'registered')
+  if (destinationIp) await setDestination(serviceId, destinationIp, adminId).catch(() => undefined)
   const dns = await runDns(serviceId, adminId).catch((e): DnsResult => ({ ok: false, stage: 'failed', status: 'failed', message: e instanceof FlowError ? e.message : 'Falha ao configurar o DNS: retome a configuração.' }))
   steps.push(`DNS: ${dns.message}`)
   return await done({ ok: true, outcome: dns.status === 'confirmed' ? 'delivered' : 'registered_dns_pending', stage: 'ok', purchaseSent: last?.purchaseSent,
@@ -182,7 +208,7 @@ async function setDns(opId: string, stage: string, status: 'pending' | 'confirme
   return { ok: status !== 'failed', stage, status, message: detail }
 }
 
-async function ensureZone(s: any, opId: string, actor: string | null): Promise<{ ok: true; created: boolean } | { ok: false; message: string }> {
+async function ensureZone(s: any, opId: string, actor: string | null): Promise<{ ok: true; created: boolean } | { ok: false; message: string; awaiting?: 'destination' | 'in_progress' }> {
   const cfg = await loadWhmConfig().catch(() => null)
   if (!cfg) return { ok: false, message: 'O servidor WHM não está configurado (Integrações → WHM/cPanel): a zona não pode ser criada. Registo mantido.' }
   const domain = String(s.domain).toLowerCase(), db = getPool()
@@ -192,16 +218,33 @@ async function ensureZone(s: any, opId: string, actor: string | null): Promise<{
       await event(opId, 'dns', { outcome: 'zone_exists', message: `zona de ${domain} já existe no WHM: não é criada outra`, actor })
       return { ok: true, created: false }
     }
-    // Reserva (uma zona por domínio) e criação; se a resposta falhar DEPOIS da criação, volta a consultar em vez de criar outra
-    await db.query("INSERT INTO domain_zones (id, domain, service_id, server_id, status) VALUES (?, ?, ?, ?, 'creating') ON DUPLICATE KEY UPDATE service_id = COALESCE(service_id, VALUES(service_id)), status = IF(status = 'failed', 'creating', status)", [randomUUID(), domain, s.id, cfg.serverId])
-    const target = await hostingTarget(s)
+    // O adddns exige um endereço para os registos A: sem destino definido NÃO se envia nada ao WHM (nunca se inventa um IP)
+    const target = await destinationFor(s, opId)
+    if (!target) {
+      const msg = 'Falta o destino (IP público do servidor de alojamento) para criar a zona no WHM. O domínio está registado: indique o IP e retome a configuração DNS.'
+      await event(opId, 'dns', { outcome: 'awaiting_destination', message: msg, actor })
+      return { ok: false, message: msg, awaiting: 'destination' }
+    }
+    // Reserva atómica (uma zona por domínio): só quem a obtém chama o adddns. Se o bloqueio da operação expirou com a 1.ª ainda em curso, a 2.ª não cria outra zona.
+    const [ins] = await db.query("INSERT IGNORE INTO domain_zones (id, domain, service_id, server_id, status) VALUES (?, ?, ?, ?, 'creating')", [randomUUID(), domain, s.id, cfg.serverId]) as any
+    let claimed = ins.affectedRows === 1
+    if (!claimed) {
+      const [re] = await db.query("UPDATE domain_zones SET status = 'creating', service_id = COALESCE(service_id, ?) WHERE domain = ? AND (status = 'failed' OR (status = 'creating' AND updated_at < CURRENT_TIMESTAMP(6) - INTERVAL 300 SECOND))", [s.id, domain]) as any
+      claimed = re.affectedRows === 1
+    }
+    if (!claimed) {
+      if (await zoneExists(cfg.config, domain).catch(() => false)) { await db.query("UPDATE domain_zones SET status = IF(status = 'creating', 'created', status) WHERE domain = ?", [domain]); return { ok: true, created: false } }
+      const msg = 'A criação da zona já está em curso noutra operação: não é criada outra. Aguarde e retome a verificação do DNS.'
+      await event(opId, 'dns', { outcome: 'zone_in_progress', message: msg, actor })
+      return { ok: false, message: msg, awaiting: 'in_progress' }
+    }
     try { await createZone(cfg.config, domain, target) }
     catch (e) {
       if (await zoneExists(cfg.config, domain).catch(() => false)) { await event(opId, 'dns', { outcome: 'zone_created_after_error', message: `a zona de ${domain} foi criada apesar do erro de resposta`, actor }) }
       else { await db.query("UPDATE domain_zones SET status = 'failed' WHERE domain = ?", [domain]); await event(opId, 'dns', { outcome: 'zone_failed', message: (e as Error).message, actor }); return { ok: false, message: `Não foi possível criar a zona no WHM (${clean((e as Error).message)}). Retome a configuração DNS: o registo não é repetido.` } }
     }
     await db.query("UPDATE domain_zones SET status = 'created' WHERE domain = ?", [domain])
-    await event(opId, 'dns', { outcome: 'zone_created', message: target ? `zona de ${domain} criada com o destino de alojamento definido` : `zona de ${domain} criada sem destino de site/e-mail (por configurar)`, actor })
+    await event(opId, 'dns', { outcome: 'zone_created', message: `zona de ${domain} criada com o destino ${target}`, actor })
     return { ok: true, created: true }
   } catch (e) {
     return { ok: false, message: `Não foi possível consultar o WHM (${clean((e as Error).message)}). Nada foi criado: retome a configuração DNS.` }
@@ -222,7 +265,7 @@ export async function runDns(serviceId: string, adminId: string | null, opts: { 
   if (s.payment_status !== 'paid') throw new FlowError('Pagamento do cliente por validar.', 409)
   const op = await getOperation(serviceId)
   if (op?.status !== 'succeeded') throw new FlowError('O domínio ainda não está registado: o DNS configura-se depois da confirmação do registo.', 409)
-  await lock(op.id)
+  const lk = await lock(op.id)
   try {
     const ctx = await dnsContext(s)
     await setOp(op.id, { dns_mode: ctx.mode, delivery_stage: 'dns' })
@@ -262,7 +305,7 @@ export async function runDns(serviceId: string, adminId: string | null, opts: { 
     } else if (!opts.verifyOnly) {
       // 4) só domínio com DNS ViralizaHost: consulta o WHM e cria a zona apenas se estiver em falta
       const z = await ensureZone(s, op.id, adminId)
-      if (!z.ok) return await setDns(op.id, 'failed', 'failed', z.message)
+      if (!z.ok) return z.awaiting ? await setDns(op.id, z.awaiting === 'destination' ? 'awaiting_destination' : 'zone_missing', 'pending', z.message) : await setDns(op.id, 'failed', 'failed', z.message)
       created = z.created; zoneKnown = true
     } else {
       const cfg = await loadWhmConfig().catch(() => null)
@@ -273,16 +316,17 @@ export async function runDns(serviceId: string, adminId: string | null, opts: { 
     for (let i = 0; created && r.verdict !== 'ok' && i < 3; i++) { await sleep(800); r = await checkDns(s.domain, ctx.ns) }
     const v = verdictToResult(r, ctx.mode, zoneKnown)
     await event(op.id, 'dns', { outcome: v.stage, message: `${v.message} [${r.servers.map(x => `${x.ns}:${x.result}`).join(' ')}]`, actor: adminId })
-    const target = ctx.mode === 'viraliza' ? await hostingTarget(s) : 'n/a'
+    const target = ctx.mode === 'viraliza' ? await destinationFor(s, op.id) : 'n/a'
     const tail = v.status === 'confirmed' && ctx.mode === 'viraliza' && !target ? ' Site e e-mail por configurar: ainda não há destino de alojamento definido para este domínio.' : ''
     const out = await setDns(op.id, v.stage, v.status, `${created ? 'Zona criada no WHM. ' : ''}${v.message}${tail}`)
     if (v.status === 'confirmed') await setOp(op.id, { delivery_stage: 'delivered' })
     return out
-  } finally { await unlock(op.id) }
+  } finally { await unlock(op.id, lk) }
 }
 
 /** Retomar a configuração DNS: nunca repete a compra nem o registo (só corre depois de «Registado»). */
-export async function resumeDns(serviceId: string, adminId: string): Promise<DeliverResult> {
+export async function resumeDns(serviceId: string, adminId: string, destinationIp?: string | null): Promise<DeliverResult> {
+  if (destinationIp) await setDestination(serviceId, destinationIp, adminId)
   const op = await getOperation(serviceId)
   if (op) await event(op.id, 'delivery', { outcome: 'resume_dns', message: 'Retomar configuração DNS', actor: adminId })
   const r = await runDns(serviceId, adminId)

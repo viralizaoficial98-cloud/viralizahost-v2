@@ -76,11 +76,12 @@ async function order(s, label, { pay = true, rename, ext = '.com' } = {}) {
 
 const WHM = process.env.WHM_SIM_URL || 'https://127.0.0.1:12087'
 const whmCtl = async path => (await fetch(`${WHM}/json-api/${path}`)).json()
-const whm = { zones: async () => (await whmCtl('_zones')), reset: () => whmCtl('_counters_reset'), dns: (ns1, ns2) => whmCtl(`_dns?${ns1 ? `ns1=${ns1}` : ''}&${ns2 ? `ns2=${ns2}` : ''}`), failZone: d => whmCtl(`_failzone?domain=${d}`), addZone: d => whmCtl(`_zone_add?domain=${d}`) }
+const whm = { zones: async () => (await whmCtl('_zones')), reset: () => whmCtl('_counters_reset'), dns: (ns1, ns2) => whmCtl(`_dns?${ns1 ? `ns1=${ns1}` : ''}&${ns2 ? `ns2=${ns2}` : ''}`), slow: ms => whmCtl(`_slowzone?ms=${ms}`), failZone: d => whmCtl(`_failzone?domain=${d}`), addZone: d => whmCtl(`_zone_add?domain=${d}`) }
 const simPost = path => fetch(`${SIM}${path}`, { method: 'POST' })
 const svcOf = id => one('SELECT provisioning_status FROM services WHERE id = ?', [id])
 const opOf = id => one("SELECT * FROM registrar_operations WHERE service_id = ? AND operation = 'register'", [id])
-const deliver = (svc, token, extra = {}) => hst('deliver', svc, { confirmToken: token, ...extra })
+const DEST = '203.0.113.10'   // IP público de documentação (RFC 5737): destino indicado pelo administrador
+const deliver = (svc, token, extra = {}) => hst('deliver', svc, { confirmToken: token, destinationIp: DEST, ...extra })
 const view = async svc => (await adm.req(`/api/admin/registrar/hostinger?serviceId=${svc}`)).json
 const setNs = (orderId, ns) => db.query('UPDATE order_items SET nameservers = ? WHERE order_id = ?', [JSON.stringify({ useDefault: false, ns }), orderId])
 const zoneRows = async d => (await db.query('SELECT status FROM domain_zones WHERE domain = ?', [d]))[0]
@@ -145,7 +146,7 @@ try {
   const ev = (await db.query("SELECT e.message FROM registrar_operation_events e JOIN registrar_operations o ON o.id = e.operation_id WHERE o.service_id = ? AND e.kind = 'dns' ORDER BY e.created_at", [C.svc.id]))[0].map(x => x.message).join(' | ')
   ok(w3.zones.includes(C.domain) && /zona de .* criada/.test(ev) && /ns1\.viralizahost\.com:soa ns2\.viralizahost\.com:soa/.test(ev), 'zona criada e ambos os servidores verificados com SOA')
   ok((await opOf(C.svc.id)).dns_status === 'confirmed' && (await svcOf(C.svc.id)).provisioning_status === 'active', 'estado DNS liberado; serviço activo')
-  ok(/Site e e-mail por configurar/.test((await opOf(C.svc.id)).dns_detail ?? ''), 'sem destino de alojamento: site e e-mail ficam por configurar (sem inventar IP)')
+  ok((await opOf(C.svc.id)).dns_target_ip === DEST && /destino 203\.0\.113\.10/.test(ev), 'a zona usa apenas o destino indicado pelo administrador (nenhum IP inventado)')
 
   // ── 4. Zona já existente ──
   console.log('\n4. Zona já existente → não cria outra')
@@ -267,6 +268,61 @@ try {
   ok(!/@ensaio\.test|Bearer|token-de-ensaio|hostinger-de-ensaio/.test(all), 'eventos e vista sem e-mails, tokens nem credenciais')
   if (process.env.APP_LOG) ok(!readFileSync(process.env.APP_LOG, 'utf8').includes(TOKEN), 'token nunca nos logs')
 
+  // ── 12. Contrato do adddns (IP obrigatório) e expiração do bloqueio com a 1.ª operação em curso ──
+  console.log('\n12. Sem destino: estado acionável · bloqueio expirado com operação em curso')
+  const expireLock = svcId => db.query("UPDATE registrar_operations SET locked_until = CURRENT_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE service_id = ?", [svcId])
+  const N = await order(c1, 'livre')
+  await whm.reset()
+  v = await view(N.svc.id)
+  const n0 = await stats()
+  r = await deliver(N.svc.id, v.preview.confirmToken, { destinationIp: undefined })
+  const opN = await opOf(N.svc.id), wN = await whm.zones()
+  const n1 = await stats()
+  ok(r.json?.outcome === 'registered_dns_pending' && opN.dns_stage === 'awaiting_destination' && opN.status === 'succeeded', `sem IP de alojamento: registado, DNS em «awaiting_destination» (${opN.dns_stage})`)
+  ok(wN.counters.adddns === 0 && wN.counters.adddnsNoIp === 0 && !wN.zones.includes(N.domain), 'o adddns NÃO foi enviado sem IP (0 chamadas) e a zona não foi criada')
+  ok(r.json?.delivery?.dns?.needsDestination === true && r.json?.delivery?.nextAction?.kind === 'resume_dns' && /IP público/.test(r.json?.delivery?.nextAction?.hint ?? ''), 'estado acionável: pede o IP e oferece «Retomar configuração DNS»')
+  ok(n1.purchaseCalls - n0.purchaseCalls === 1, 'uma única compra até aqui')
+  r = await hst('resume_dns', N.svc.id, { destinationIp: '10.0.0.5' })
+  ok(r.status === 400 && (await whm.zones()).counters.adddns === 0, `IP privado recusado (HTTP ${r.status}); nada enviado ao WHM`)
+  r = await hst('resume_dns', N.svc.id)
+  ok((await opOf(N.svc.id)).dns_stage === 'awaiting_destination' && (await whm.zones()).counters.adddns === 0, 'retomar sem IP continua à espera, sem tocar no WHM')
+  r = await hst('resume_dns', N.svc.id, { destinationIp: DEST })
+  const n2 = await stats(), wN2 = await whm.zones()
+  ok(r.json?.outcome === 'delivered' && wN2.counters.adddns === 1 && wN2.counters.adddnsNoIp === 0 && n2.purchaseCalls === n1.purchaseCalls && n2.setupCalls === n1.setupCalls, 'com IP válido: só o DNS é retomado (1 adddns com IP; 0 compras, 0 registos novos)')
+  ok((await zoneRows(N.domain)).length === 1 && (await one("SELECT COUNT(*) n FROM services WHERE order_id = ?", [N.o.id])).n === 1, 'uma zona e um serviço, sem duplicados')
+
+  // 12b. Bloqueio expirado com a COMPRA ainda em curso (resposta lenta do fornecedor): a 2.ª operação consulta, não compra de novo
+  const Lz = await order(c1, 'lento')
+  v = await view(Lz.svc.id)
+  const l0 = await stats()
+  const first = deliver(Lz.svc.id, v.preview.confirmToken)
+  await sleep(900); await expireLock(Lz.svc.id)
+  const v2 = await view(Lz.svc.id)
+  const second = deliver(Lz.svc.id, v2.preview.confirmToken)
+  const [fr, sr] = await Promise.all([first, second])
+  v = await view(Lz.svc.id); if (v.preview.next !== 'done') await deliver(Lz.svc.id, v.preview.confirmToken)
+  const l1 = await stats()
+  ok(l1.purchaseCalls - l0.purchaseCalls === 1, `bloqueio expirado com a compra em curso: ${l1.purchaseCalls - l0.purchaseCalls} compra (HTTP ${fr.status}/${sr.status})`)
+  const opL = await opOf(Lz.svc.id), nL = (await one("SELECT COUNT(*) n FROM services WHERE order_id = ?", [Lz.o.id])).n
+  ok(opL.status === 'succeeded' && nL === 1 && (await zoneRows(Lz.domain)).length <= 1, `registado uma vez; um só serviço; no máximo uma zona (op=${opL.status}/${opL.provider_status} serviços=${nL} next=${v.preview.next} 1.ª=${fr.json?.outcome} 2.ª=${sr.json?.outcome ?? sr.json?.error})`)
+
+  // 12c. Bloqueio expirado com a CRIAÇÃO DA ZONA ainda em curso: a 2.ª operação não chama o adddns
+  const Mz = await order(c1, 'livre')
+  v = await view(Mz.svc.id); await deliver(Mz.svc.id, v.preview.confirmToken, { destinationIp: undefined })
+  await whm.reset(); await whm.slow(4000)
+  const z1 = hst('resume_dns', Mz.svc.id, { destinationIp: DEST })
+  await sleep(900); await expireLock(Mz.svc.id)
+  const z2r = await hst('resume_dns', Mz.svc.id, { destinationIp: DEST })
+  const mid = await whm.zones()
+  const opMid = await opOf(Mz.svc.id)
+  ok(mid.counters.adddns === 1 && /em curso/.test(z2r.json?.message ?? opMid.dns_detail ?? ''), `2.ª operação com o bloqueio expirado não cria outra zona (adddns=${mid.counters.adddns}; ${opMid.dns_detail?.slice(0, 80)})`)
+  await z1; await whm.slow(0)
+  r = await hst('resume_dns', Mz.svc.id)
+  const endZ = await whm.zones()
+  ok(r.json?.outcome === 'delivered' && endZ.counters.adddns === 1 && (await zoneRows(Mz.domain)).length === 1, `acabada a 1.ª, a retoma confirma o DNS: 1 adddns, 1 zona (${r.json?.outcome})`)
+  const unl = await one("SELECT locked_until, lock_token FROM registrar_operations WHERE service_id = ?", [Mz.svc.id])
+  ok(unl.locked_until === null && unl.lock_token === null, 'bloqueio libertado no fim (só o dono o liberta)')
+
   // ── 11. Navegador: painel (janela «Registar na Hostinger») e Área do Cliente, computador e telemóvel ──
   console.log('\n11. Navegador: painel e Área do Cliente')
   const { chromium } = (await import('node:module')).createRequire(import.meta.url)('playwright')
@@ -290,8 +346,13 @@ try {
     await shot(ap, 'admin-aprovar')
     await ap.getByTestId('delivery-accept').check()
     await ap.getByTestId('delivery-approve').click()
+    await ap.getByTestId('delivery-status').filter({ hasText: 'Domínio registado · DNS pendente' }).waitFor({ timeout: 60000 })
+    ok(await ap.getByTestId('delivery-destination-ip').count() === 1 && await ap.getByTestId('delivery-resume-dns').isDisabled(), 'sem destino: «Domínio registado · DNS pendente» pede o IP e «Retomar» fica desactivado')
+    await shot(ap, 'admin-sem-destino')
+    await ap.getByTestId('delivery-destination-ip').fill(DEST)
+    await ap.getByTestId('delivery-resume-dns').click()
     await ap.getByTestId('delivery-status').filter({ hasText: 'Domínio registado · DNS activo' }).waitFor({ timeout: 60000 })
-    ok(/DNS activo/.test(await ap.getByTestId('delivery-status').innerText()) && await ap.getByTestId('delivery-history').count() === 1, 'uma aprovação → «Domínio registado · DNS activo», com histórico')
+    ok(/DNS activo/.test(await ap.getByTestId('delivery-status').innerText()) && await ap.getByTestId('delivery-history').count() === 1, 'IP indicado → retoma só o DNS → «Domínio registado · DNS activo», com histórico')
     await shot(ap, 'admin-entregue')
     await ap.keyboard.press('Escape')
     // DNS pendente → Retomar
