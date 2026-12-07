@@ -43,6 +43,7 @@
  *   GET /firewall/{f}, POST|DELETE regras, activate/deactivate/sync). Stats: vmOps[vmId] (todas as operações de
  *   escrita por VM — a VM protegida tem de ficar a 0), firewallCreated, snapshotOps, backupRestores, hostnames.
  */
+import { dnsServer } from './dns-wire.mjs'
 import http from 'node:http'
 
 const args = Object.fromEntries(process.argv.slice(2).map(a => { const [k, ...v] = a.replace(/^--/, '').split('='); return [k, v.join('=')] }))
@@ -187,6 +188,8 @@ const now = () => new Date().toISOString()
 function seed(d) {
   if (domains.has(d)) return
   if (/^recupera/.test(label(d))) domains.set(d, { id: ++seq, status: 'pending_setup', registered_at: null, verification: null, ns: [] })
+  // viralizaia*: registado, com a delegação JÁ publicada para os servidores ViralizaHost (a zona não existe no WHM → REFUSED)
+  if (/^viralizaia/.test(label(d))) domains.set(d, { id: ++seq, status: 'active', registered_at: now(), verification: null, ns: ['ns1.viralizahost.com', 'ns2.viralizahost.com'] })
   if (/^antigo/.test(label(d))) domains.set(d, { id: ++seq, status: 'active', registered_at: now(), verification: null, ns: ['ns1.dns-parking.com', 'ns2.dns-parking.com'] })
 }
 // Catálogo com o comportamento REAL do filtro por prefixo: «.COM*» devolve também .COM.BR, .COM.ES,
@@ -248,6 +251,7 @@ http.createServer(async (req, res) => {
     vpsPending.delete(sub); const vm = createVm(x.it, { ...x.setup, hostname: x.setup.hostname }, sub, 'initial', false)
     return send(res, 200, { ok: true, vm: vm.id })
   }
+  if (p === '/_hold' && req.method === 'POST') { const d = url.searchParams.get('domain'); if (url.searchParams.get('off')) hold.delete(d); else hold.add(d); return send(res, 200, { hold: [...hold] }) }
   if (p === '/_next_domain' && req.method === 'POST') { nextDomainPurchase = url.searchParams.get('mode') === 'ok' ? null : url.searchParams.get('mode'); return send(res, 200, { nextDomainPurchase }) }
   if (p === '/_setup' && req.method === 'POST') { setupMode = url.searchParams.get('mode') || 'ok'; return send(res, 200, { setupMode }) }
   if (p === '/_setup_finish' && req.method === 'POST') { const x = domains.get(url.searchParams.get('domain')); if (!x) return send(res, 404, { message: 'inexistente' }); x.status = 'active'; x.registered_at = now(); return send(res, 200, { ok: true }) }
@@ -573,3 +577,12 @@ http.createServer(async (req, res) => {
   }
   send(res, 404, { message: 'Not found' })
 }).listen(PORT, '127.0.0.1', () => console.log(`Hostinger simulada em http://127.0.0.1:${PORT}`))
+
+// Resolvedor «público» de ensaio (UDP): NS dos domínios = delegação publicada. POST /_hold?domain=… atrasa a propagação (responde os NS antigos).
+const hold = new Set()
+export const holdDomain = d => hold.add(d)
+dnsServer(Number(process.env.MOCK_DNS_RESOLVER_PORT || 12055), name => {
+  const x = domains.get(name)
+  if (!x || x.status !== 'active') return { rcode: 3 }
+  return { ns: hold.has(name) ? ['ns1.dns-parking.com', 'ns2.dns-parking.com'] : (x.ns?.length ? x.ns : ['ns1.dns-parking.com', 'ns2.dns-parking.com']) }
+}, 'Hostinger DNS público')

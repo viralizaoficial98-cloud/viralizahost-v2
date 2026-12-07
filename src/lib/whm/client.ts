@@ -720,3 +720,23 @@ export async function listPackages(config: WHMConfig): Promise<WHMPackage[]> {
     maxpop: String(p.MAXPOP ?? ''), maxsql: String(p.MAXSQL ?? ''), maxaddon: String(p.MAXADDON ?? ''),
   })).filter(p => p.name)
 }
+
+/* ───────────── Zonas DNS (WHM API 1: dumpzone / adddns) ───────────── */
+
+/** A zona DNS do domínio existe neste servidor? (dumpzone). Erro de ligação/permissões → lança (nunca se assume «em falta»). */
+export async function zoneExists(config: WHMConfig, domain: string): Promise<boolean> {
+  const url = new URL(`${config.url.replace(/\/$/, '')}/json-api/dumpzone`)
+  url.searchParams.set('api.version', '1'); url.searchParams.set('domain', domain)
+  const res = await fetch(url.toString(), { headers: { Authorization: `whm ${config.username ?? 'root'}:${config.token}`, Accept: 'application/json' }, cache: 'no-store' })
+  if (!res.ok) throw new Error(`WHM API error: ${res.status} ${res.statusText}`)
+  const data = await res.json()
+  if (data?.metadata?.result === 1) return Array.isArray(data?.data?.zone) ? data.data.zone.length > 0 : true
+  const reason = String(data?.metadata?.reason ?? '')
+  if (/does not exist|not exist|no such zone|not found|could not find/i.test(reason)) return false
+  throw new Error(reason || 'WHM error')
+}
+
+/** Cria a zona DNS (adddns). `ip` só se existir um destino de alojamento definido: nunca se inventa um endereço. */
+export async function createZone(config: WHMConfig, domain: string, ip?: string | null) {
+  return whmRequest(config, 'adddns', { domain, ...(ip ? { ip } : {}) })
+}
