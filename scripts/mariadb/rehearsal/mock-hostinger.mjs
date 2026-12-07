@@ -97,13 +97,15 @@ const TEMPLATES = [
   { id: 1200, name: 'AlmaLinux 9 with cPanel', description: 'cPanel & WHM (licença paga)' }, { id: 1201, name: 'Ubuntu 24.04 with CyberPanel', description: 'CyberPanel + OpenLiteSpeed' },
   { id: 1204, name: 'Ubuntu 24.04 with Plesk', description: 'Plesk Obsidian (licença paga)' }, { id: 1202, name: 'Ubuntu 24.04 with n8n', description: 'n8n (automação)' },
   { id: 1299, name: 'Debian 12 with Ensaio Erro', description: 'Instalação que falha (ensaio)' },
-  { id: 1230, name: 'AlmaLinux 9', description: 'AlmaLinux 9' },
+  { id: 1230, name: 'AlmaLinux 9', description: 'AlmaLinux 9' }, { id: 1220, name: 'Ubuntu 24.04 with Nextcloud', description: 'Nextcloud (aplicação, NÃO é um painel de alojamento)' }, { id: 1096, name: 'Ubuntu 24.04 with CloudPanel', description: 'CloudPanel (nome e descrição do simulador)' }, { id: 1126, name: 'AlmaLinux 9 with cPanel & WHM', description: 'cPanel & WHM (nome e descrição do simulador)' },
   { id: 1210, name: 'Ubuntu 24.04 with Ollama', description: 'Ollama (modelos de IA locais)' }, { id: 1211, name: 'Ubuntu 24.04 with MySQL', description: 'MySQL 8' },
   { id: 1212, name: 'Ubuntu 24.04 with Odoo', description: 'Odoo (ERP)' }, { id: 1213, name: 'Ubuntu 24.04 with Node.js', description: 'Node.js LTS' },
 ]
 // POST /_templates?set=al10: o template «AlmaLinux 9» (1230) deixa de existir e a Hostinger passa a sugerir «AlmaLinux 10» (1231)
 let tplSet = 'default'
-const templatesNow = () => tplSet === 'al10' ? [...TEMPLATES.filter(t => t.id !== 1230), { id: 1231, name: 'AlmaLinux 10', description: 'AlmaLinux 10' }] : TEMPLATES
+// POST /_recreate?mode=ok|erro500|recusa|lost|timeout: comportamento do próximo pedido de reinstalação (todos os modos voltam a «ok» depois de usados)
+let recreateMode = 'ok', recreateTimeout = false
+const templatesNow = () => tplSet === 'empty' ? [] : tplSet === 'al10' ? [...TEMPLATES.filter(t => t.id !== 1230), { id: 1231, name: 'AlmaLinux 10', description: 'AlmaLinux 10' }] : TEMPLATES
 const fwView = f => ({ id: f.id, name: f.name, is_synced: f.synced, rules: f.rules, created_at: now(), updated_at: now() })
 const isPanelOrApp = id => / with /.test(TEMPLATES.find(t => t.id === Number(id))?.name ?? '')
 // Estado derivado do tempo: criação/instalação, ligar/desligar/reiniciar e reinstalação terminam sozinhos
@@ -233,7 +235,8 @@ http.createServer(async (req, res) => {
   }
   // (as subscrições da conta «de produção» simulada, AzProd…, nunca se apagam)
   if (p === '/_subs_clear' && req.method === 'POST') { const all = new URL(req.url, 'http://x').searchParams.get('all') === '1', used = new Set([...vms.values()].map(v => v.subscription_id)); for (const [k, v] of subs) if (!k.startsWith('AzProd') && (all || v._orphan || !used.has(k))) subs.delete(k); return send(res, 200, { ok: true }) } // remove as subscrições avulsas e as sem VM (ambiguidade entre suítes)
-  if (p === '/_templates' && req.method === 'POST') { tplSet = url.searchParams.get('set') === 'al10' ? 'al10' : 'default'; return send(res, 200, { tplSet }) }
+  if (p === '/_recreate' && req.method === 'POST') { recreateMode = url.searchParams.get('mode') || 'ok'; return send(res, 200, { recreateMode }) }
+  if (p === '/_templates' && req.method === 'POST') { tplSet = ['al10', 'down', 'empty'].includes(url.searchParams.get('set')) ? url.searchParams.get('set') : 'default'; return send(res, 200, { tplSet }) }
   if (p === '/_docker' && req.method === 'POST') { const v = vms.get(Number(url.searchParams.get('vm'))); if (!v) return send(res, 404, {}); v._docker = url.searchParams.get('on') !== '0'; return send(res, 200, { ok: true }) }
   if (p === '/_whois' && req.method === 'POST') { whoisMode = new URL(req.url, 'http://x').searchParams.get('mode') || 'default'; return send(res, 200, { whoisMode }) }
   if (p === '/_whois_clear' && req.method === 'POST') { whois.length = 0; return send(res, 200, { ok: true }) }
@@ -280,7 +283,7 @@ http.createServer(async (req, res) => {
   // do centro — bnk, fast, mum2… — nunca é o país; «de» e «us» são nomes técnicos de centros que NÃO são alemão/americano)
   if (req.method === 'GET' && p === '/api/vps/v1/data-centers' && dcSet === 'ten') { stats.reads++; return send(res, 200, TEN_DCS) }
   if (req.method === 'GET' && p === '/api/vps/v1/data-centers') { stats.reads++; return send(res, 200, [{ id: 19, name: 'fra', location: 'de', city: 'Frankfurt', continent: 'Europe' }, { id: 21, name: 'lis', location: 'pt', city: 'Lisboa', continent: 'Europe' }, { id: 17, name: 'bos', location: 'us', city: 'Boston', continent: 'North America' }]) }
-  if (req.method === 'GET' && p === '/api/vps/v1/templates') { stats.reads++; return send(res, 200, templatesNow()) }
+  if (req.method === 'GET' && p === '/api/vps/v1/templates') { stats.reads++; if (tplSet === 'down') return send(res, 503, { message: 'Service Unavailable' }); return send(res, 200, templatesNow()) }
   if (req.method === 'GET' && p === '/api/vps/v1/virtual-machines') { stats.reads++; return send(res, 200, [...vms.values()].map(vmView)) }
   let vmm = p.match(/^\/api\/vps\/v1\/virtual-machines\/(\d+)$/)
   if (req.method === 'GET' && vmm) { stats.reads++; const vm = vms.get(Number(vmm[1])); return vm ? send(res, 200, vmView(vm)) : send(res, 404, { error: 'Virtual machine not found' }) }
@@ -375,7 +378,7 @@ http.createServer(async (req, res) => {
     }
   }
   // Gestão (sem custo): acções, energia, reinstalação, palavra-passe root, chaves SSH
-  vmm = p.match(/^\/api\/vps\/v1\/virtual-machines\/(\d+)\/(actions|start|stop|restart|recreate|root-password|ssh-keys)(?:\/(\d+))?$/)
+  vmm = p.match(/^\/api\/vps\/v1\/virtual-machines\/(\d+)\/(actions|start|stop|restart|recreate|root-password|panel-password|ssh-keys)(?:\/(\d+))?$/)
   if (vmm) {
     const vm = vms.get(Number(vmm[1])); const op = vmm[2]
     if (!vm) return send(res, 404, { error: 'Virtual machine not found' })
@@ -395,6 +398,12 @@ http.createServer(async (req, res) => {
       if (req.method === 'DELETE') vm._keys = vm._keys.filter(k => !b.keys.includes(k))
       return send(res, 200, actView(addAction(vm, 'ssh_keys_update', Date.now())))
     }
+    if (op === 'panel-password' && req.method === 'PUT') {
+      const b = await body(req)
+      if (!/^(?=.*[A-Z])(?=.*[a-z])(?=.*\d)(?=.*[#%+:?@])[A-Za-z\d#%+:?@]{12,50}$/.test(String(b.password ?? ''))) return send(res, 422, { error: 'Password does not meet requirements.' })
+      stats.vpsPanelPasswords = (stats.vpsPanelPasswords ?? 0) + 1   // o valor nunca é guardado
+      return send(res, 200, actView(addAction(vm, 'set_panel_password', Date.now() + 500)))
+    }
     if (op === 'root-password' && req.method === 'PUT') {
       const b = await body(req)
       if (!ROOT_PW.test(String(b.password ?? ''))) return send(res, 422, { error: 'Password does not meet requirements.' })
@@ -412,12 +421,20 @@ http.createServer(async (req, res) => {
     if (op === 'restart') { if (st !== 'running') return send(res, 422, { error: 'Virtual machine is not running.' }); vm.state = 'stopping'; vm._transition = { to: 'running', at: Date.now() + 2000 }; return send(res, 200, actView(addAction(vm, 'vps_restart', Date.now() + 2000))) }
     if (op === 'recreate') {
       const b = await body(req)
+      stats.vpsRecreateCalls = (stats.vpsRecreateCalls ?? 0) + 1   // TODOS os pedidos recebidos (aplicados ou não)
+      const rm = recreateMode; recreateMode = 'ok'
+      if (rm === 'erro500') return send(res, 500, { error: 'Internal error' })     // não aplicado
+      if (rm === 'recusa') return send(res, 422, { error: 'Template cannot be installed on this plan.' })     // não aplicado
+      if (rm === 'lost') { await sleep(DELAY); return send(res, 500, { error: 'Gateway timeout' }) }         // não aplicado; a resposta chega tarde
+      if (rm === 'timeout') { recreateTimeout = true }                                                         // aplicado; a resposta chega depois do tempo limite
       if (!TEMPLATES.some(t => t.id === Number(b.template_id))) return send(res, 422, { error: 'Invalid template_id.' })
       if (b.password && !ROOT_PW.test(String(b.password))) return send(res, 422, { error: 'Password does not meet requirements.' })
       stats.vpsRecreates = (stats.vpsRecreates ?? 0) + 1
       const at = Date.now() + VPS_READY
       vm.state = 'recreating'; vm._transition = { to: 'running', at }; vm.template = { id: Number(b.template_id), name: TEMPLATES.find(t => t.id === Number(b.template_id)).name }
-      return send(res, 200, actView(installAction(vm, b.template_id, at)))
+      const out = actView(installAction(vm, b.template_id, at))
+      if (recreateTimeout) { recreateTimeout = false; await sleep(DELAY) }
+      return send(res, 200, out)
     }
   }
   if (req.method === 'POST' && p === '/api/vps/v1/virtual-machines') {

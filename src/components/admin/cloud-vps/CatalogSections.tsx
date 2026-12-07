@@ -121,11 +121,11 @@ export function TemplatesSection() {
   )
 }
 function TemplateEdit({ item, groups, plans, locations, onClose, onSaved }: any) {
-  const [f, setF] = useState({ group: item.group, category: item.category, licType: item.license.type, monthlyKz: item.license.monthlyKz ?? '', plans: item.plans as string[], locations: item.locations as string[], minRamGb: item.minRamGb ?? '', accessUrl: item.accessUrl ?? '', detail: item.detail ?? '' })
+  const [f, setF] = useState({ group: item.group, category: item.category, licType: item.license.type, monthlyKz: item.license.monthlyKz ?? '', plans: item.plans as string[], locations: item.locations as string[], minRamGb: item.minRamGb ?? '', accessUrl: item.accessUrl ?? '', detail: item.detail ?? '', licenseConfirmed: item.licenseConfirmed === true })
   const [err, setErr] = useState('')
   const save = async () => {
     setErr('')
-    try { const j = await cvPost({ action: 'templates_save', images: [{ id: item.id, group: f.group, category: f.category, license: { type: f.licType, monthlyKz: f.licType === 'paid' ? f.monthlyKz : null }, plans: f.plans, locations: f.locations, minRamGb: f.minRamGb, accessUrl: f.accessUrl, detail: f.detail }] }); onSaved(j.images) }
+    try { const j = await cvPost({ action: 'templates_save', images: [{ id: item.id, group: f.group, category: f.category, license: { type: f.licType, monthlyKz: f.licType === 'paid' ? f.monthlyKz : null }, licenseConfirmed: f.licenseConfirmed, plans: f.plans, locations: f.locations, minRamGb: f.minRamGb, accessUrl: f.accessUrl, detail: f.detail }] }); onSaved(j.images) }
     catch (e) { setErr((e as Error).message) }
   }
   const toggle = (k: 'plans' | 'locations', v: string) => setF({ ...f, [k]: f[k].includes(v) ? f[k].filter(x => x !== v) : [...f[k], v] })
@@ -142,6 +142,7 @@ function TemplateEdit({ item, groups, plans, locations, onClose, onSaved }: any)
         <p className="font-semibold mt-1">Centros de dados (nenhum = todos)</p>
         <div className="flex flex-wrap gap-2">{locations.map((l: any) => <label key={l.id} className="flex items-center gap-1"><input type="checkbox" checked={f.locations.includes(String(l.id))} onChange={() => toggle('locations', String(l.id))} />{l.label}</label>)}</div>
         <label className="block">RAM mínima (GB)<input className={`${input} w-24 block`} type="number" value={f.minRamGb} onChange={e => setF({ ...f, minRamGb: e.target.value })} /></label>
+        <label className="flex items-center gap-2" data-testid="catalog-license-confirmed"><input type="checkbox" checked={f.licenseConfirmed} onChange={e => setF({ ...f, licenseConfirmed: e.target.checked })} /> Licença e requisitos confirmados (necessário para o cliente instalar este painel)</label>
         <label className="block">Endereço de acesso (ex.: https://{'{ip}'}:5678)<input className={`${input} w-full`} value={f.accessUrl} onChange={e => setF({ ...f, accessUrl: e.target.value })} /></label>
         <label className="block">Descrição mostrada ao cliente<input className={`${input} w-full`} value={f.detail} onChange={e => setF({ ...f, detail: e.target.value })} /></label>
         {err && <ErrorBox msg={err} />}

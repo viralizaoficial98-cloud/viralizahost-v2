@@ -115,9 +115,9 @@ export function hostingerVpsClient({ token, baseUrl = HOSTINGER_API, timeoutMs =
       try { const j = await read(`/api/vps/v1/virtual-machines/${encodeURIComponent(String(id))}/actions/${encodeURIComponent(String(actionId))}`); return (j?.data ?? j) as VpsAction } catch { return null }
     },
     /** Gestão (sem custo): ligar, desligar, reiniciar, reinstalar, palavra-passe root, chaves SSH. */
-    async manage(id: number | string, op: 'start' | 'stop' | 'restart' | 'recreate' | 'root-password' | 'ssh-keys-add' | 'ssh-keys-remove', body?: Record<string, unknown>): Promise<ManageOutcome> {
+    async manage(id: number | string, op: 'start' | 'stop' | 'restart' | 'recreate' | 'root-password' | 'panel-password' | 'ssh-keys-add' | 'ssh-keys-remove', body?: Record<string, unknown>): Promise<ManageOutcome> {
       const vm = `/api/vps/v1/virtual-machines/${encodeURIComponent(String(id))}`
-      const [method, path] = op === 'root-password' ? ['PUT', `${vm}/root-password`] : op === 'ssh-keys-add' ? ['POST', `${vm}/ssh-keys`] : op === 'ssh-keys-remove' ? ['DELETE', `${vm}/ssh-keys`] : ['POST', `${vm}/${op}`]
+      const [method, path] = op === 'root-password' ? ['PUT', `${vm}/root-password`] : op === 'panel-password' ? ['PUT', `${vm}/panel-password`] : op === 'ssh-keys-add' ? ['POST', `${vm}/ssh-keys`] : op === 'ssh-keys-remove' ? ['DELETE', `${vm}/ssh-keys`] : ['POST', `${vm}/${op}`]
       let r
       try { r = await call(method, path, body) } catch (e) { return { ok: false, status: 0, message: (e as Error).name === 'TimeoutError' ? 'A Hostinger não respondeu dentro do tempo limite.' : 'Ligação à Hostinger falhou.' } }
       if (r.status >= 200 && r.status < 300) { const a = r.json?.data ?? r.json; return { ok: true, action: a && typeof a === 'object' && 'state' in a ? a as VpsAction : null } }

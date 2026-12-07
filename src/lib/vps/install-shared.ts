@@ -47,6 +47,8 @@ export interface InstallOptionRow {
   /** Painel/aplicação: sistema operativo incluído na imagem (uma única escolha). */
   includedOs?: string | null
   license?: InstallLicense
+  /** Licença/requisitos do painel confirmados pela equipa (a API da Hostinger não os indica). Por omissão: por confirmar. */
+  licenseConfirmed?: boolean
   /** Ids de localização onde a imagem pode ser instalada (vazio = todas). */
   locations?: string[]
   /** RAM mínima do plano (GB) e/ou lista de planos permitidos (slugs; vazio = todos). */
@@ -108,6 +110,7 @@ export function normalizeRow(r: InstallOptionRow): Required<Omit<InstallOptionRo
     icon: r.icon ?? guess.icon ?? 'generic', includedOs: r.includedOs !== undefined ? r.includedOs : guess.includedOs ?? null,
     license: { type: lic.type === 'paid' ? 'paid' : 'included', monthlyKz: lic.type === 'paid' && lic.monthlyKz != null ? Number(lic.monthlyKz) : null, note: lic.note ?? null },
     locations: Array.isArray(r.locations) ? r.locations.map(String) : [], minRamGb: r.minRamGb != null && Number(r.minRamGb) > 0 ? Number(r.minRamGb) : null,
+    licenseConfirmed: r.licenseConfirmed === true,
     plans: Array.isArray(r.plans) ? r.plans.map(String) : [], accessUrl: r.accessUrl ?? null, sshUser: r.sshUser || 'root',
     group: isInstallGroup(r.group) ? r.group : templateGroup(r.label, r.category ?? guess.category ?? 'os'),
   }
@@ -165,4 +168,12 @@ export function describeVpsOptions(o: { location?: { label: string } | null; ima
   const lic = img?.license?.type === 'paid' ? `licença ${fmt(img.license.monthlyKz ?? 0)}/mês${img.license.total ? ` (${fmt(img.license.total)} no período)` : ''}` : null
   const parts = [o.location ? `Localização: ${o.location.label}` : null, what, lic, o.later ? 'Instalação: escolher depois do pagamento' : null].filter(Boolean)
   return parts.length ? parts.join(' · ') : null
+}
+
+/** Família de painel reconhecida no nome (cloudpanel, cpanel/whm, plesk…); `null` se o nome não indica nenhum painel conhecido. */
+export function panelFamily(name: string): string | null {
+  const k = String(name ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
+  if (k.includes('cloudpanel')) return 'CloudPanel'
+  if (k.includes('cpanel') || k.includes('whm')) return 'cPanel/WHM'
+  return ['cyberpanel', 'plesk', 'directadmin', 'webmin', 'hestia', 'virtualmin', 'vestacp'].find(f => k.includes(f)) ?? null
 }

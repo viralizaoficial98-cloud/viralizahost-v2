@@ -6,6 +6,7 @@ import type { MyVps } from '@/lib/vps/manage'
 import type { InstallOption } from '@/lib/vps/install-shared'
 import { InstallIcon } from '@/components/purchase/VpsInstallPicker'
 import { VPS_TONE } from './tone'
+import { InstallPanelSection } from './InstallPanelSection'
 import { VpsBackupsCard, VpsDetailsCard, VpsFirewallCard, VpsMetricsCard, VpsPlanActions } from './VpsExtras'
 import { AccessPanel, AccessSummary, DnsPanel, DockerPanel, Risk, Unavailable, btn, card, field, get, post, type Caps } from './VpsPanels'
 
@@ -219,6 +220,7 @@ export function VpsManager({ initial }: { initial: MyVps }) {
             {tab === 'os' && (
               <>
                 <Risk kind="destructive">Reinstalar apaga todos os dados do VPS (também snapshots). Exige confirmação; faça antes uma cópia de segurança.</Risk>
+                <InstallPanelSection vpsId={vps.id} vpsName={vps.plan} reference={vps.reference} onChanged={load} />
                 <Reinstall installs={installs} current={vps.install?.id ?? null} busy={busy === 'reinstall'} disabled={working}
                   onReinstall={(img, confirmText) => run('reinstall', 'Reinstalação', { action: 'reinstall', image: img, acceptDataLoss: true, confirmText })} />
                 <DockerPanel id={vps.id} cap={caps?.docker} />
