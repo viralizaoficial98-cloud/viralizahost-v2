@@ -118,6 +118,7 @@ function imageConfig(raw: any, prev: ImageRow | undefined): InstallOptionRow {
     version: raw?.version === undefined ? prev?.version ?? null : str(raw.version, 40), icon: str(raw?.icon, 30) ?? prev?.icon ?? 'generic',
     includedOs: cat === 'os' ? null : raw?.includedOs === undefined ? prev?.includedOs ?? null : str(raw.includedOs),
     license: { type: licType, monthlyKz: licType === 'paid' ? monthly : null, note: raw?.license?.note === undefined ? prev?.license.note ?? null : str(raw.license.note, 160) },
+    licenseConfirmed: raw?.licenseConfirmed === undefined ? prev?.licenseConfirmed === true : raw.licenseConfirmed === true,
     locations: list(raw?.locations, prev?.locations), minRamGb: minRam || null, plans: list(raw?.plans, prev?.plans), accessUrl: url, sshUser: user,
     group: raw?.group === undefined ? prev?.group ?? null : isInstallGroup(raw.group) ? raw.group : prev?.group ?? null,
   }

@@ -362,7 +362,7 @@ const hideChrome = p => p.addStyleTag({ content: 'header, [class*=sticky], [clas
     // Reinstalação com confirmação separada
     r = await clientVps(c2, svMain.id)
     const reinstallIds = r.json.installs.map(i => i.id)
-    ok(reinstallIds.includes(UBU) && reinstallIds.includes(CPANEL) && !reinstallIds.includes(PLESK), `reinstalação: opções compatíveis (${reinstallIds.join(', ')}); licença paga só a já contratada`)
+    ok(reinstallIds.includes(UBU) && !reinstallIds.includes(CPANEL) && !reinstallIds.includes(PLESK), `reinstalação de SO: só sistemas (${reinstallIds.join(', ')}); painéis têm fluxo próprio («Instalar painel»)`)
     r = await clientAct(c2, svMain.id, { action: 'reinstall', image: UBU, acceptDataLoss: true, confirmText: 'sim' })
     ok(r.status === 422, 'reinstalar sem escrever REINSTALAR → recusado no servidor')
     const rc0 = (await mockStats()).vpsRecreates ?? 0

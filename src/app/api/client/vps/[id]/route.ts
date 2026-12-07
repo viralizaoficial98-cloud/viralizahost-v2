@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { createAuthClient } from '@/lib/supabase/server'
-import { VpsManageError, revealInitialAccess, addSshKey, availableInstalls, chooseInstall, getMyVps, liveStatus, powerAction, reinstall, setRootPassword, vpsAccess, vpsBackupOp, vpsBackups, vpsCapabilities, vpsDetails, vpsDns, vpsDnsOp, vpsDocker, vpsDockerOp, vpsFirewall, removeSshKey, vpsFirewallOp, vpsMetrics } from '@/lib/vps/manage'
+import { VpsManageError, revealInitialAccess, addSshKey, availableInstalls, chooseInstall, panelCatalog, installStatus, startImageInstall, setPanelPassword, getMyVps, liveStatus, powerAction, reinstall, setRootPassword, vpsAccess, vpsBackupOp, vpsBackups, vpsCapabilities, vpsDetails, vpsDns, vpsDnsOp, vpsDocker, vpsDockerOp, vpsFirewall, removeSshKey, vpsFirewallOp, vpsMetrics } from '@/lib/vps/manage'
 import { clientIp, rateLimit } from '@/lib/auth/rate-limit'
 import { cookies } from 'next/headers'
 import { issueTerminalTicket } from '@/lib/vps/terminal'
@@ -31,12 +31,14 @@ export async function GET(req: NextRequest, { params }: Ctx) {
     if (view === 'backups') return NextResponse.json(await vpsBackups(me, id), ns)
     if (view === 'access') return NextResponse.json(await vpsAccess(me, id), ns)
     if (view === 'capabilities') return NextResponse.json(await vpsCapabilities(me, id), ns)
+    if (view === 'panels') return NextResponse.json(await panelCatalog(me, id), ns)
+    if (view === 'install_status') return NextResponse.json({ operation: await installStatus(me, id) }, ns)
     if (view === 'docker') return NextResponse.json(await vpsDocker(me, id), ns)
     if (view === 'dns') return NextResponse.json(await vpsDns(me, id), ns)
     if (view === 'firewall') return NextResponse.json(await vpsFirewall(me, id), ns)
     if (req.nextUrl.searchParams.get('live') === '1') return NextResponse.json(await liveStatus(me, id), { headers: { 'Cache-Control': 'no-store' } })
     const vps = await getMyVps(me, id)
-    const installs = vps.awaitingChoice || vps.manageable ? await availableInstalls(me, id) : []
+    const installs = vps.awaitingChoice || vps.manageable ? await availableInstalls(me, id, { includePanels: vps.awaitingChoice }) : []
     return NextResponse.json({ vps, installs }, { headers: { 'Cache-Control': 'no-store' } })
   } catch (e) { return fail(e) }
 }
@@ -54,6 +56,8 @@ export async function POST(req: NextRequest, { params }: Ctx) {
       // Senha inicial: devolvida UMA vez, nunca em cache
       case 'reveal_access': return NextResponse.json(await revealInitialAccess(me, id), { headers: { 'Cache-Control': 'no-store' } })
       case 'reinstall': return NextResponse.json(await reinstall(me, id, { image: body.image, acceptDataLoss: body.acceptDataLoss, confirmText: body.confirmText }))
+      case 'install_panel': return NextResponse.json(await startImageInstall(me, id, { image: body.image, acceptDataLoss: body.acceptDataLoss, confirmText: body.confirmText }, 'panel'))
+      case 'panel_password': return NextResponse.json(await setPanelPassword(me, id, body.password))
       case 'choose_install': return NextResponse.json(await chooseInstall(me, id, body.image))
       case 'backup_op': return NextResponse.json(await vpsBackupOp(me, id, { op: body.op, backupId: body.backupId, confirmText: body.confirmText }))
       case 'ssh_key_remove': return NextResponse.json(await removeSshKey(me, id, { fingerprint: body.fingerprint, confirmText: body.confirmText }))

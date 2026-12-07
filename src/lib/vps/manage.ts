@@ -3,12 +3,13 @@ import { vpsStage, VPS_STAGE_CLIENT, type VpsStage } from './stages'
 import { accessSecretInfo, revealAccessSecret, readDivergence } from './activation'
 import { getPool } from '@/lib/db/pool'
 import { createHash, randomUUID } from 'node:crypto'
-import { imageRow, publicVpsOptions, vpsClient } from './settings'
+import { imageRow, loadVpsSettings, publicVpsOptions, vpsClient } from './settings'
 import { ACTION_PENDING, type VpsAction } from './hostinger-vps'
 import { VPS_CLIENT_STATE, accessUrlFor, fitsLocation, vpsClientState, type VpsClientState } from './install-shared'
 import { VPS_CYCLES } from '@/lib/commerce/vps-shared'
 import { assertVmNotProtected, loadCloudSettings } from './cloud'
 import { invalidateHostKeys } from './hostkeys'
+import { connect } from 'node:net'
 
 // «Os meus VPS» (Área do Cliente). Cada função recebe o id do cliente autenticado e só actua sobre serviços dele
 // (services.profile_id). Nenhuma palavra-passe é guardada, registada ou enviada por e-mail: a palavra-passe root
@@ -203,32 +204,291 @@ async function installChoices(r: any, locationId: string | null) {
   const o = await publicVpsOptions({ slug: r.plan_slug, ramGb: specs.ramGb ?? null })
   return o.images.filter(i => fitsLocation(i, locationId))
 }
-export async function availableInstalls(profileId: string, serviceId: string) {
+export async function availableInstalls(profileId: string, serviceId: string, opts: { includePanels?: boolean } = {}) {
   const r = await own(profileId, serviceId)
   const o = json(r.options) ?? {}
   const req = json(r.request) ?? {}
   const current = String((req.current_image ?? o.image)?.id ?? '')
   // Licença paga: só a já paga (a mesma imagem); outras licenças pagas exigem nova encomenda/suporte
-  return (await installChoices(r, o.location?.id ?? null)).filter(i => i.license.type === 'included' || i.id === current)
+  // Painéis têm fluxo próprio («Instalar painel»: licença confirmada, requisitos, estado): não entram na reinstalação de SO/aplicações
+  return (await installChoices(r, o.location?.id ?? null)).filter(i => (opts.includePanels || i.category !== 'panel') && (i.license.type === 'included' || i.id === current))
 }
 
-/** Reinstalar (apaga todos os dados): exige confirmação explícita e separada. */
+/** Reinstalar (apaga todos os dados): exige confirmação explícita e separada. Reserva atómica por VPS (ver startImageInstall). */
 export async function reinstall(profileId: string, serviceId: string, input: { image?: unknown; acceptDataLoss?: unknown; confirmText?: unknown }) {
+  return startImageInstall(profileId, serviceId, input, 'os')
+}
+
+// ───────────────────────── Instalar painel (e reinstalar SO) ─────────────────────────
+// A API da Hostinger (OpenAPI 6.3.0) só devolve {id, name, description, documentation} por template: NÃO classifica painéis nem indica
+// licença, requisitos ou compatibilidade. A categoria, a licença (e a sua confirmação), a RAM mínima, os planos/localizações e o endereço de
+// acesso vêm do catálogo do administrador («Cloud VPS → SO e aplicações»), associados ao id real do template. A elegibilidade é recalculada
+// no servidor a cada pedido (dono, estado do serviço, VM protegida/interna, catálogo, licença, plano, localização, RAM, estado e acções da VM,
+// existência do template no fornecedor) e a instalação reutiliza a operação de reinstalação (`recreate`) com reserva atómica.
+
+export interface PanelOption {
+  id: string; label: string; panel: string; version: string | null; includedOs: string | null
+  license: { type: 'included' | 'paid'; confirmed: boolean; monthlyKz: number | null; note: string | null; text: string }
+  manual: boolean; current: boolean; accessKnown: boolean
+  eligible: boolean; reasons: string[]; limitations: string[]
+}
+export interface InstallOpView {
+  id: string; kind: string; templateId: string; label: string; panel: string | null; includedOs: string | null
+  status: string; stage: 'accepted' | 'running' | 'installed' | 'unconfirmed' | 'failed' | 'sending'; stageLabel: string; help: string
+  requestedAt: string | null; finishedAt: string | null; active: boolean
+  panelAccess: null | { state: 'available' | 'starting' | 'unknown_address'; url: string | null; nextStep: string | null; passwordPending: boolean }
+}
+export interface PanelCatalog {
+  status: 'ok' | 'empty' | 'provider_unavailable'; message: string | null
+  vm: { state: string | null; ramGb: number | null; busy: boolean } | null
+  panels: PanelOption[]; operation: InstallOpView | null
+}
+const NO_EVIDENCE_SECONDS = () => Math.max(5, Number(process.env.VPS_INSTALL_NO_EVIDENCE_SECONDS) || 120)
+const licenseText = (l: { type: string; confirmed: boolean; monthlyKz: number | null }) =>
+  l.type === 'paid' ? (l.confirmed ? `Licença paga${l.monthlyKz ? ` (${l.monthlyKz.toLocaleString('pt-PT')} Kz/mês)` : ''} — confirmada` : 'Licença paga — por confirmar')
+    : l.confirmed ? 'Sem licença adicional — confirmado' : 'Licença por confirmar pela equipa'
+
+async function liveVm(client: any, vmId: string) {
+  try {
+    const [vm, acts] = await Promise.all([client.virtualMachine(vmId), client.actions(vmId)])
+    return { ok: true as const, vm, acts: acts as VpsAction[] }
+  } catch { return { ok: false as const, vm: null, acts: [] as VpsAction[] } }
+}
+const vmRamGb = (vm: any) => (vm?.memory ? Math.round((Number(vm.memory) / 1024) * 10) / 10 : null)
+
+/** Elegibilidade de uma opção (revalidada no servidor em cada pedido). Reúne motivos de bloqueio e limitações não verificáveis. */
+function evaluate(img: any, ctx: { plan: { slug: string; ramGb: number | null }; locationId: string | null; currentId: string; live: Awaited<ReturnType<typeof liveVm>>; templates: Set<string> | null; active: any | null }) {
+  const reasons: string[] = [], limitations: string[] = []
+  const { live } = ctx
+  if (ctx.active) reasons.push('Há uma instalação em curso ou por confirmar neste VPS.')
+  if (!/^\d+$/.test(img.id) || img.source === 'manual') reasons.push('Este painel é instalado manualmente pela equipa: peça suporte.')
+  if (!fitsLocation(img, ctx.locationId)) reasons.push('Indisponível na localização deste VPS.')
+  if (img.plans?.length && !img.plans.includes(ctx.plan.slug)) reasons.push('Não compatível com o plano deste VPS.')
+  const ramGb = vmRamGb(live.vm) ?? ctx.plan.ramGb
+  if (img.minRamGb) {
+    if (ramGb != null && ramGb < img.minRamGb) reasons.push(`Requer pelo menos ${img.minRamGb} GB de RAM (este VPS tem ${ramGb} GB).`)
+    else if (ramGb == null) limitations.push('Não foi possível verificar a RAM do VPS face ao mínimo exigido.')
+  } else limitations.push('A API da Hostinger não indica requisitos mínimos por painel e a equipa não definiu a RAM mínima: não verificado.')
+  const cur = img.id === ctx.currentId
+  if (img.license.type === 'paid' && !cur) reasons.push('Requer uma licença paga que a ViralizaHost não contrata automaticamente: peça suporte para a contratar e instalar.')
+  else if (!img.licenseConfirmed && !cur) reasons.push('Licença e requisitos por confirmar pela equipa: ainda não é possível instalar. Pedir suporte acelera a confirmação.')
+  if (cur) reasons.push('Este painel já está instalado neste VPS.')
+  if (ctx.templates && !ctx.templates.has(img.id)) reasons.push('Esta imagem já não está disponível no fornecedor.')
+  if (live.ok) {
+    const st = String(live.vm?.state ?? '')
+    if (!['running', 'stopped'].includes(st)) reasons.push(`O VPS está no estado «${st || 'desconhecido'}»: aguarde que fique ligado ou desligado.`)
+    if (live.vm?.actions_lock === 'locked' || live.acts.some(a => ACTION_PENDING.includes(String(a.state)))) reasons.push('Há uma operação em curso neste VPS. Aguarde que termine.')
+  } else reasons.push('Não foi possível consultar o estado do VPS no fornecedor agora. Tente mais tarde.')
+  return { eligible: reasons.length === 0, reasons, limitations }
+}
+
+async function templateIds(client: any): Promise<Set<string> | null> {
+  try { return new Set((await client.templates() as { id: number }[]).map(t => String(t.id))) } catch { return null }
+}
+
+async function planCtx(r: any) {
+  let specs: { ramGb?: number | null } = {}
+  try { specs = json(r.plan_specs) ?? {} } catch { /* */ }
+  return { slug: String(r.plan_slug ?? ''), ramGb: specs.ramGb ?? null }
+}
+
+/** Catálogo de painéis para este VPS do cliente, com elegibilidade, estado do fornecedor e da última operação. */
+export async function panelCatalog(profileId: string, serviceId: string): Promise<PanelCatalog> {
+  const { r, client, vmId } = await managed(profileId, serviceId)
+  const o = json(r.options) ?? {}, req = json(r.request) ?? {}
+  const currentId = String((req.current_image ?? o.image)?.id ?? '')
+  const [live, templates, active] = await Promise.all([liveVm(client, vmId), templateIds(client), reconcileActive(r, client, vmId)])
+  const plan = await planCtx(r)
+  // Todos os painéis activados pelo administrador: os incompatíveis com este VPS aparecem bloqueados, com o motivo
+  const panels: PanelOption[] = []
+  for (const full of (await loadVpsSettings()).images.filter(x => x.enabled && x.category === 'panel')) {
+    const e = evaluate(full, { plan, locationId: o.location?.id ?? null, currentId, live, templates, active })
+    // Sem consulta ao fornecedor não se pode confirmar o template: bloqueado com motivo próprio
+    if (templates === null) { e.reasons.push('Não foi possível confirmar a imagem com o fornecedor agora. Tente mais tarde.'); e.eligible = false }
+    const lic = { type: full.license.type, confirmed: full.licenseConfirmed === true, monthlyKz: full.license.monthlyKz ?? null, note: full.license.note ?? null }
+    panels.push({ id: full.id, label: full.label, panel: full.name, version: full.version, includedOs: full.includedOs, license: { ...lic, text: licenseText(lic) },
+      manual: !/^\d+$/.test(full.id) || full.source === 'manual', current: full.id === currentId, accessKnown: !!full.accessUrl, ...e })
+  }
+  panels.sort((a, b) => Number(b.eligible) - Number(a.eligible) || (/cloudpanel/i.test(b.label) ? 1 : 0) - (/cloudpanel/i.test(a.label) ? 1 : 0) || (/cpanel/i.test(b.label) ? 1 : 0) - (/cpanel/i.test(a.label) ? 1 : 0) || a.label.localeCompare(b.label))
+  const status: PanelCatalog['status'] = templates === null ? 'provider_unavailable' : panels.length === 0 ? 'empty' : 'ok'
+  const message = status === 'provider_unavailable' ? 'Não foi possível consultar o catálogo de imagens do fornecedor agora. Isto é temporário: tente novamente dentro de instantes.'
+    : status === 'empty' ? 'Ainda não há imagens de painel publicadas para este VPS. Os sistemas operativos continuam disponíveis em «Reinstalar»; peça suporte para saber se um painel pode ser instalado.' : null
+  const op = await latestOperation(serviceId, r)
+  return { status, message, vm: live.ok ? { state: live.vm?.state ?? null, ramGb: vmRamGb(live.vm), busy: live.vm?.actions_lock === 'locked' || live.acts.some(a => ACTION_PENDING.includes(String(a.state))) } : null, panels, operation: op }
+}
+
+/** Reconcilia a operação activa com o fornecedor (sem enviar nada): aceita, em curso, concluída, falhada ou por confirmar. */
+async function reconcileActive(r: any, client: any, vmId: string): Promise<any | null> {
+  const db = getPool()
+  const [[op]] = await db.query('SELECT * FROM vps_install_operations WHERE service_id = ? AND active = 1', [r.id]) as any
+  if (!op) return null
+  if (['reserved', 'sending'].includes(op.status) && Date.now() - new Date(op.requested_at).getTime() < 90_000) return op   // ainda a ser enviada
+  const live = await liveVm(client, vmId)
+  if (!live.ok) return op                                              // sem consulta: mantém o estado (não repete)
+  const target = String(op.template_id), sentAt = new Date(op.sent_at ?? op.requested_at).getTime()
+  // Só contam acções posteriores ao pedido (id acima da linha de base; sem base, pelo relógio com folga curta): uma instalação anterior não prova esta
+  const base = op.baseline_action != null ? Number(op.baseline_action) : null
+  const recent = live.acts.filter(a => base != null && Number.isFinite(Number(a.id)) ? Number(a.id) > base : new Date(a.created_at ?? 0).getTime() >= sentAt - 3_000)
+  const vmState = String(live.vm?.state ?? ''), tplId = String(live.vm?.template?.id ?? '')
+  const pending = live.vm?.actions_lock === 'locked' || recent.some(a => ACTION_PENDING.includes(String(a.state)))
+  const errored = recent.find(a => String(a.state) === 'error')
+  const set = async (status: string, message: string | null, finish: boolean, action?: string | null) => {
+    await db.query(`UPDATE vps_install_operations SET status = ?, message = ?, action_id = COALESCE(?, action_id)${finish ? ', active = NULL, finished_at = CURRENT_TIMESTAMP(6)' : ''} WHERE id = ?`, [status, message, action ?? null, op.id])
+    return { ...op, status, message, active: finish ? null : 1 }
+  }
+  const act = recent[0]
+  if (errored) { const x = await set('failed', 'A instalação falhou no fornecedor.', true, String(errored.id)); await auditOp(r, op, 'client_install_failed', 'a instalação falhou no fornecedor'); return finishNull(x) }
+  if (vmState === 'recreating' || pending) return await set('running', null, false, act ? String(act.id) : null)
+  if (recent.length && vmState === 'running' && (tplId === target || recent.some(a => String(a.state) === 'success'))) {
+    const x = await set('succeeded', null, true, act ? String(act.id) : null); await auditOp(r, op, 'client_install_done', 'instalação concluída (VM em execução)'); return finishNull(x)
+  }
+  if (op.status === 'unknown' || op.status === 'sending') {
+    // Sem qualquer sinal do pedido passado o tempo de segurança: não chegou ao fornecedor → pode repetir
+    if (!recent.length && vmState !== 'recreating' && Date.now() - sentAt > NO_EVIDENCE_SECONDS() * 1000) {
+      const x = await set('failed', 'O pedido não chegou ao fornecedor (sem acção registada). Pode tentar de novo.', true)
+      await auditOp(r, op, 'client_install_failed', 'sem evidência do pedido no fornecedor; operação libertada'); return finishNull(x)
+    }
+    return op
+  }
+  return op
+}
+const finishNull = (_x?: unknown) => null as null // eslint-disable-line @typescript-eslint/no-unused-vars
+async function auditOp(r: any, op: any, event: string, text: string) {
+  await audit({ op_id: r.op_id, id: r.id }, event, `${text}: «${op.template_label}» (template ${op.template_id}, ${op.kind}) na VM ${op.provider_vm_id}`, op.profile_id)
+}
+
+async function probePanel(ip: string | null, urlTpl: string | null): Promise<'ok' | 'down'> {
+  if (!ip || !urlTpl) return 'down'
+  let port = 443
+  try { const u = new URL(urlTpl.replace(/\{ip\}/g, ip)); port = Number(u.port) || (u.protocol === 'http:' ? 80 : 443) } catch { return 'down' }
+  const testMode = process.env.VPS_PANEL_PROBE_TEST === '1'   // só no ambiente de ensaio (up.sh); nunca definido em produção
+  const host = testMode ? '127.0.0.1' : ip
+  if (!testMode && /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.)/.test(ip)) return 'down'
+  return await new Promise<'ok' | 'down'>(resolve => {
+    const s = connect({ host, port, timeout: 3000 })
+    s.once('connect', () => { s.destroy(); resolve('ok') }); s.once('timeout', () => { s.destroy(); resolve('down') }); s.once('error', () => resolve('down'))
+  })
+}
+
+async function latestOperation(serviceId: string, r: any): Promise<InstallOpView | null> {
+  const [[op]] = await getPool().query('SELECT * FROM vps_install_operations WHERE service_id = ? ORDER BY requested_at DESC LIMIT 1', [serviceId]) as any
+  if (!op) return null
+  const st = String(op.status)
+  const stage: InstallOpView['stage'] = st === 'succeeded' ? 'installed' : st === 'failed' ? 'failed' : st === 'unknown' ? 'unconfirmed' : st === 'running' ? 'running' : st === 'sending' || st === 'reserved' ? 'sending' : 'accepted'
+  const LABEL = { accepted: 'Pedido aceite', running: 'Instalação em curso', installed: 'Instalação concluída', unconfirmed: 'Resultado por confirmar', failed: 'Erro na instalação', sending: 'A enviar o pedido' } as const
+  const HELP = {
+    accepted: 'O fornecedor aceitou o pedido. A instalação começa em instantes.', running: 'O VPS está a ser reinstalado. Pode sair desta página: o estado é recuperado quando voltar.',
+    installed: 'A reinstalação terminou. O painel pode demorar alguns minutos a arrancar.', unconfirmed: 'Não recebemos uma resposta conclusiva do fornecedor. Estamos a confirmar o estado: não repita o pedido.',
+    failed: op.message ?? 'A instalação não foi concluída.', sending: 'A enviar o pedido ao fornecedor…',
+  } as const
+  const img = await imageRow(op.template_id)
+  let panelAccess: InstallOpView['panelAccess'] = null
+  if (stage === 'installed' && op.kind === 'panel') {
+    const ip = r.ipv4 ?? null
+    const [[pw]] = await getPool().query("SELECT 1 x FROM vps_provider_events WHERE provider_order_id = ? AND event = 'client_panel_password' AND created_at >= ? LIMIT 1", [r.op_id, op.requested_at]) as any
+    if (!img?.accessUrl) panelAccess = { state: 'unknown_address', url: null, nextStep: 'O endereço de acesso a este painel ainda não está confirmado pela ViralizaHost. Peça suporte para o receber.', passwordPending: !pw }
+    else if (await probePanel(ip, img.accessUrl) === 'ok') panelAccess = { state: 'available', url: accessUrlFor(img.accessUrl, ip), nextStep: pw ? 'Abra o painel e termine a configuração inicial (conta de administrador e domínio).' : 'Defina a palavra-passe do painel e abra o painel para a configuração inicial.', passwordPending: !pw }
+    else panelAccess = { state: 'starting', url: null, nextStep: 'A reinstalação terminou, mas o painel ainda não responde. Aguarde alguns minutos e volte a verificar.', passwordPending: !pw }
+  }
+  return { id: op.id, kind: op.kind, templateId: String(op.template_id), label: op.template_label, panel: op.kind === 'panel' ? img?.name ?? op.template_label : null, includedOs: op.included_os, status: st, stage, stageLabel: LABEL[stage], help: HELP[stage],
+    requestedAt: op.requested_at ? new Date(op.requested_at).toISOString() : null, finishedAt: op.finished_at ? new Date(op.finished_at).toISOString() : null, active: !!op.active, panelAccess }
+}
+
+/** Estado recuperável da última instalação (reconcilia com o fornecedor antes de responder). */
+export async function installStatus(profileId: string, serviceId: string) {
+  const { r, client, vmId } = await managed(profileId, serviceId)
+  await reconcileActive(r, client, vmId)
+  return latestOperation(serviceId, r)
+}
+
+/**
+ * Instala uma imagem (SO ou painel) usando o `recreate` do fornecedor. Destrutivo: exige confirmação explícita (REINSTALAR).
+ * 1) titularidade/estado/VM protegida (managed); 2) elegibilidade recalculada no servidor; 3) reserva atómica (um pedido activo por VPS);
+ * 4) um único pedido; 5) timeout/resposta inconclusiva → «unknown»: não se repete antes de reconciliar com o fornecedor.
+ */
+export async function startImageInstall(profileId: string, serviceId: string, input: { image?: unknown; acceptDataLoss?: unknown; confirmText?: unknown }, expect: 'os' | 'panel') {
   if (input.acceptDataLoss !== true || String(input.confirmText ?? '').trim().toUpperCase() !== 'REINSTALAR') throw new VpsManageError('Confirme que aceita a perda de todos os dados e escreva REINSTALAR.', 422)
   const { r, client, vmId } = await managed(profileId, serviceId)
-  const choices = await availableInstalls(profileId, serviceId)
-  const img = choices.find(i => i.id === String(input.image ?? ''))
-  if (!img) throw new VpsManageError('Instalação indisponível para este VPS (localização, plano ou licença). Escolha outra ou peça suporte.', 422)
-  if (!/^\d+$/.test(img.id)) throw new VpsManageError('Esta instalação é feita pela equipa: peça suporte.', 409)
-  const acts = await client.actions(vmId).catch(() => null)
-  if (acts?.some(a => ACTION_PENDING.includes(String(a.state)))) throw new VpsManageError('Há uma operação em curso neste VPS. Aguarde que termine.', 409)
+  const o = json(r.options) ?? {}, req0 = json(r.request) ?? {}
+  const currentId = String((req0.current_image ?? o.image)?.id ?? '')
+  const imageId = String(input.image ?? '')
+  // Estado anterior por reconciliar (timeout, pedido em curso): não se envia nada novo
+  const active = await reconcileActive(r, client, vmId)
+  if (active) throw new VpsManageError(active.status === 'unknown' ? 'Há um pedido anterior com resultado por confirmar. Estamos a consultar o fornecedor: aguarde antes de repetir.' : 'Já há uma instalação em curso neste VPS. Aguarde que termine.', 409, 'busy')
+  let img: any
+  if (expect === 'panel') {
+    const plan = await planCtx(r)
+    const full = (await loadVpsSettings()).images.find(i => i.id === imageId && i.category === 'panel' && i.enabled) ?? null
+    if (!full) throw new VpsManageError('Painel indisponível para este VPS (catálogo, plano ou localização). Escolha outro ou peça suporte.', 422, 'panel_unavailable')
+    const live = await liveVm(client, vmId), templates = await templateIds(client)
+    if (templates === null) throw new VpsManageError('Não foi possível confirmar a imagem com o fornecedor agora. Nada foi enviado; tente mais tarde.', 503, 'provider_unavailable')
+    const ev = evaluate(full, { plan, locationId: o.location?.id ?? null, currentId, live, templates, active: null })
+    if (!ev.eligible) throw new VpsManageError(`Este painel não pode ser instalado: ${ev.reasons[0]}`, 422, 'panel_ineligible')
+    img = full
+  } else {
+    const choices = await availableInstalls(profileId, serviceId)
+    const c = choices.find(i => i.id === imageId)
+    if (!c) throw new VpsManageError('Instalação indisponível para este VPS (localização, plano ou licença). Escolha outra ou peça suporte.', 422)
+    if (!/^\d+$/.test(c.id)) throw new VpsManageError('Esta instalação é feita pela equipa: peça suporte.', 409)
+    img = c
+    const live = await liveVm(client, vmId)
+    if (live.ok && (live.vm?.actions_lock === 'locked' || live.acts.some(a => ACTION_PENDING.includes(String(a.state))))) throw new VpsManageError('Há uma operação em curso neste VPS. Aguarde que termine.', 409)
+  }
+  const opId = randomUUID(), kind = expect === 'panel' ? 'panel' : (img.category ?? 'os')
+  const before = await liveVm(client, vmId)
+  const ids = before.acts.map(a => Number(a.id)).filter(Number.isFinite)
+  const baseline = before.ok ? (ids.length ? Math.max(...ids) : 0) : null
+  try {
+    await getPool().query("INSERT INTO vps_install_operations (id, service_id, profile_id, provider_vm_id, kind, template_id, template_label, included_os, license_type, license_confirmed, baseline_action, status, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', 1)",
+      [opId, serviceId, profileId, vmId, kind, img.id, String(img.label).slice(0, 160), img.includedOs ?? null, img.license?.type ?? null, img.licenseConfirmed ? 1 : 0, baseline])
+  } catch (e) {
+    if ((e as { code?: string }).code === 'ER_DUP_ENTRY') throw new VpsManageError('Já há uma instalação em curso neste VPS. Aguarde que termine.', 409, 'busy')
+    throw e
+  }
+  await getPool().query("UPDATE vps_install_operations SET status = 'sending', sent_at = CURRENT_TIMESTAMP(6) WHERE id = ?", [opId])
+  await audit(r, 'client_install_requested', `instalação pedida pelo cliente: «${img.label}» (template ${img.id}, ${kind}) na VM ${vmId}; confirmação de perda de dados dada`, profileId)
   const res = await client.manage(vmId, 'recreate', { template_id: Number(img.id) })
-  if (!res.ok) throw new VpsManageError(`A Hostinger não aceitou a reinstalação (${res.message}). Nada foi alterado.`, 502)
+  const opRow = { template_label: img.label, template_id: img.id, kind, provider_vm_id: vmId, profile_id: profileId }
+  if (!res.ok) {
+    const definitive = [400, 401, 403, 404, 409, 422].includes(res.status)
+    if (definitive) {
+      await getPool().query("UPDATE vps_install_operations SET status = 'failed', active = NULL, finished_at = CURRENT_TIMESTAMP(6), message = ? WHERE id = ?", [`O fornecedor recusou o pedido (${res.message})`.slice(0, 400), opId])
+      await auditOp(r, opRow, 'client_install_failed', `pedido recusado pelo fornecedor (HTTP ${res.status}); nada foi alterado`)
+      throw new VpsManageError(`A Hostinger não aceitou a instalação (${res.message}). Nada foi alterado.`, 502)
+    }
+    // Timeout / ligação perdida / 5xx: o pedido pode ter sido executado. Fica «unknown» (activa) até reconciliar; a chave de host pode ter mudado.
+    await getPool().query("UPDATE vps_install_operations SET status = 'unknown', message = ? WHERE id = ?", ['Resposta inconclusiva do fornecedor: a confirmar.', opId])
+    await invalidateHostKeys(r.id, 'reinstall')
+    await auditOp(r, opRow, 'client_install_unknown', `resultado por confirmar (HTTP ${res.status || 'sem resposta'})`)
+    return { ok: true, unconfirmed: true, operationId: opId, message: 'Não recebemos uma resposta conclusiva do fornecedor. O pedido pode ter sido aceite: estamos a confirmar. Não repita.' }
+  }
   const req = json(r.request) ?? {}
   req.current_image = { id: img.id, label: img.label, category: img.category, name: img.name, version: img.version, includedOs: img.includedOs }
   await getPool().query('UPDATE vps_provider_orders SET request = ? WHERE id = ?', [JSON.stringify(req), r.op_id])
-  await invalidateHostKeys(r.id, 'reinstall')   // nova instalação = nova chave de host: exige validação explícita
-  await audit(r, 'client_reinstall', `reinstalação com «${img.label}» (template ${img.id}) confirmada pelo cliente; acção ${res.action?.id ?? '—'}`, profileId)
+  await getPool().query("UPDATE vps_install_operations SET status = 'accepted', action_id = ?, message = NULL WHERE id = ?", [res.action?.id != null ? String(res.action.id) : null, opId])
+  await invalidateHostKeys(r.id, 'reinstall')   // nova instalação = nova chave de host: exige validação explícita (o terminal continua a exigir a identidade do servidor)
+  await auditOp(r, opRow, 'client_reinstall', `reinstalação confirmada pelo cliente e aceite pelo fornecedor (acção ${res.action?.id ?? '—'})`)
+  return { action: res.action, operationId: opId }
+}
+
+/** Palavra-passe do painel (só painéis): enviada uma vez para a API; nunca guardada nem registada. */
+export const panelPasswordProblem = (pw: string): string | null => {
+  if (pw.length < 12 || pw.length > 50) return 'Use entre 12 e 50 caracteres.'
+  if (!/[A-Z]/.test(pw) || !/[a-z]/.test(pw) || !/\d/.test(pw)) return 'Inclua maiúsculas, minúsculas e números.'
+  if (!/[#%+:?@]/.test(pw)) return 'Inclua pelo menos um destes símbolos: # % + : ? @'
+  if (/[^A-Za-z0-9#%+:?@]/.test(pw)) return 'Só são permitidos letras, números e os símbolos # % + : ? @'
+  return null
+}
+export async function setPanelPassword(profileId: string, serviceId: string, password: unknown) {
+  const pw = typeof password === 'string' ? password : ''
+  const problem = panelPasswordProblem(pw)
+  if (problem) throw new VpsManageError(problem, 422)
+  const { r, client, vmId } = await managed(profileId, serviceId)
+  const [[op]] = await getPool().query("SELECT id FROM vps_install_operations WHERE service_id = ? AND kind = 'panel' AND status = 'succeeded' ORDER BY requested_at DESC LIMIT 1", [serviceId]) as any
+  if (!op) throw new VpsManageError('Só disponível depois de instalar um painel neste VPS.', 409)
+  const res = await client.manage(vmId, 'panel-password', { password: pw })
+  if (!res.ok) throw new VpsManageError(res.status === 422 ? 'A Hostinger recusou esta palavra-passe. Escolha outra.' : `Não foi possível definir a palavra-passe do painel (${res.message}).`, res.status === 422 ? 422 : 502)
+  await audit(r, 'client_panel_password', 'palavra-passe do painel definida pelo cliente (valor não guardado)', profileId)
   return { action: res.action }
 }
 
