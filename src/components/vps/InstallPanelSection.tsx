@@ -93,6 +93,10 @@ export function InstallPanelSection({ vpsId, vpsName, reference, onChanged }: { 
         </div>
       )}
 
+      {cat?.vm && (
+        <p className="text-xs text-[#64748B] mb-3" data-testid="panel-vm-specs">VPS no fornecedor: {[cat.vm.providerPlan, cat.vm.cpus ? `${cat.vm.cpus} vCPU` : null, cat.vm.ramGb ? `${cat.vm.ramGb} GB RAM` : null, cat.vm.diskGb ? `${cat.vm.diskGb} GB` : null, cat.vm.currentImage].filter(Boolean).join(' · ')}</p>
+      )}
+      {cat?.vm?.divergence && <p className="text-sm rounded-xl border border-amber-300 bg-amber-50 text-amber-900 p-3 mb-3" role="status" data-testid="panel-vm-divergence">{cat.vm.divergence}</p>}
       {cat?.status === 'provider_unavailable' && <p className="text-sm rounded-xl border border-amber-300 bg-amber-50 text-amber-900 p-3 mb-3" role="status" data-testid="panel-provider-unavailable">{cat.message}</p>}
       {cat?.status === 'empty' && <p className="text-sm rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] p-3" data-testid="panel-empty">{cat.message} <Link href={`/tickets?assunto=${encodeURIComponent(`Painel no VPS — ${reference}`)}`} className="underline">Pedir suporte</Link>.</p>}
 

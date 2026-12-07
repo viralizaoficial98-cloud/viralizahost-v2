@@ -169,3 +169,11 @@ export function describeVpsOptions(o: { location?: { label: string } | null; ima
   const parts = [o.location ? `Localização: ${o.location.label}` : null, what, lic, o.later ? 'Instalação: escolher depois do pagamento' : null].filter(Boolean)
   return parts.length ? parts.join(' · ') : null
 }
+
+/** Família de painel reconhecida no nome (cloudpanel, cpanel/whm, plesk…); `null` se o nome não indica nenhum painel conhecido. */
+export function panelFamily(name: string): string | null {
+  const k = String(name ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
+  if (k.includes('cloudpanel')) return 'CloudPanel'
+  if (k.includes('cpanel') || k.includes('whm')) return 'cPanel/WHM'
+  return ['cyberpanel', 'plesk', 'directadmin', 'webmin', 'hestia', 'virtualmin', 'vestacp'].find(f => k.includes(f)) ?? null
+}

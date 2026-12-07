@@ -97,7 +97,7 @@ const TEMPLATES = [
   { id: 1200, name: 'AlmaLinux 9 with cPanel', description: 'cPanel & WHM (licença paga)' }, { id: 1201, name: 'Ubuntu 24.04 with CyberPanel', description: 'CyberPanel + OpenLiteSpeed' },
   { id: 1204, name: 'Ubuntu 24.04 with Plesk', description: 'Plesk Obsidian (licença paga)' }, { id: 1202, name: 'Ubuntu 24.04 with n8n', description: 'n8n (automação)' },
   { id: 1299, name: 'Debian 12 with Ensaio Erro', description: 'Instalação que falha (ensaio)' },
-  { id: 1230, name: 'AlmaLinux 9', description: 'AlmaLinux 9' }, { id: 1220, name: 'Ubuntu 24.04 with CloudPanel', description: 'CloudPanel (ensaio)' },
+  { id: 1230, name: 'AlmaLinux 9', description: 'AlmaLinux 9' }, { id: 1220, name: 'Ubuntu 24.04 with Nextcloud', description: 'Nextcloud (aplicação, NÃO é um painel de alojamento)' }, { id: 1096, name: 'Ubuntu 24.04 with CloudPanel', description: 'CloudPanel (nome e descrição do simulador)' }, { id: 1126, name: 'AlmaLinux 9 with cPanel & WHM', description: 'cPanel & WHM (nome e descrição do simulador)' },
   { id: 1210, name: 'Ubuntu 24.04 with Ollama', description: 'Ollama (modelos de IA locais)' }, { id: 1211, name: 'Ubuntu 24.04 with MySQL', description: 'MySQL 8' },
   { id: 1212, name: 'Ubuntu 24.04 with Odoo', description: 'Odoo (ERP)' }, { id: 1213, name: 'Ubuntu 24.04 with Node.js', description: 'Node.js LTS' },
 ]

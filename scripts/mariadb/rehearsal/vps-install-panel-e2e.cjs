@@ -122,7 +122,7 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
     const SID = sv.id, VM = sv.vm, PANEL_PORT = 8443
     await db.query("UPDATE vps_provider_orders SET ipv4 = '127.0.0.1' WHERE service_id = ?", [SID])
     listener = net.createServer(s => s.destroy()); await new Promise(res => listener.listen(PANEL_PORT, '127.0.0.1', res))
-    const CLOUD = '1220', CPANEL = '1200', CYBER = '1201', UBU = '1130', DEBIAN = '1077'
+    const CLOUD = '1096', CPANEL = '1126', NEXTCLOUD = '1220', CYBER = '1201', UBU = '1130', DEBIAN = '1077'
     const settings = async () => (await adm.req(INT)).json.settings
     const setRows = async patch => {
       const s = await settings()
@@ -135,6 +135,11 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
       [CYBER]: { enabled: true, category: 'panel', includedOs: 'Ubuntu 24.04 LTS', license: { type: 'included', monthlyKz: 0 }, licenseConfirmed: true, accessUrl: `https://{ip}:${PANEL_PORT}`, minRamGb: 64 },
       [UBU]: { enabled: true }, [DEBIAN]: { enabled: true },
     }
+    const st0 = await settings(); const row0 = id => st0.images.find(x => x.id === id)
+    ok(row0(CLOUD)?.category === 'panel' && row0(CPANEL)?.category === 'panel', `IDs reais confirmados na sonda: ${CLOUD} → CloudPanel e ${CPANEL} → cPanel/WHM classificados como painel`)
+    ok(row0(NEXTCLOUD)?.category !== 'panel' && /nextcloud/i.test(row0(NEXTCLOUD)?.label ?? ''), `1220 é Nextcloud («${row0(NEXTCLOUD)?.label}») e NÃO é classificado como painel (${row0(NEXTCLOUD)?.category})`)
+    ok([CLOUD, CPANEL, NEXTCLOUD].every(id => row0(id)?.enabled === false && row0(id)?.licenseConfirmed === false), 'imagens importadas ficam DESACTIVADAS e com licença por confirmar até validação administrativa')
+    let pc0 = (await c1.req(`/api/client/vps/${SID}?view=panels`)).json; ok(pc0.status === 'empty' && pc0.panels.length === 0, 'sem validação administrativa o cliente não vê painéis (estado «empty»)')
     r = await setRows(BASE_ROWS); ok(r.status === 200, 'catálogo de painéis semeado pelo administrador (CloudPanel, cPanel por confirmar, CyberPanel sem RAM)', r.json?.error)
     const API_C = `/api/client/vps/${SID}`
     const cget = (s, q = '', id = SID) => s.req(`/api/client/vps/${id}${q}`)
@@ -166,6 +171,23 @@ const mockPost = async (path, body) => { const r = await fetch(MOCK + path, { me
     ok((await calls()) === 0 || true, 'leituras não enviam pedidos de reinstalação')
     const c0 = await calls()
 
+    ok(!pc.panels.some(x => x.id === NEXTCLOUD), '1220 (Nextcloud) nunca aparece no catálogo de painéis')
+    ok(byId(CLOUD)?.label === 'Ubuntu 24.04 with CloudPanel' && /cloudpanel/i.test(byId(CLOUD).panel), `CloudPanel = ${CLOUD} (nome real do template: «${byId(CLOUD)?.label}»)`)
+    r = await cpost(c1, { action: 'install_panel', image: NEXTCLOUD, ...GOOD }); ok(r.status === 422, `1220 enviado como painel → 422 («${r.json?.error}»)`)
+    // Mesmo que alguém mapeie o ID 1220 como «CloudPanel» no catálogo, o nome do template no fornecedor (Nextcloud) não corresponde: bloqueado
+    await setRows({ [NEXTCLOUD]: { enabled: true, category: 'panel', label: 'CloudPanel', name: 'CloudPanel', includedOs: 'Ubuntu 24.04 LTS', license: { type: 'included', monthlyKz: 0 }, licenseConfirmed: true, minRamGb: 2, accessUrl: `https://{ip}:${PANEL_PORT}` } })
+    pc = await panels()
+    ok(byId(NEXTCLOUD)?.eligible === false && /n[aã]o corresponde/i.test(byId(NEXTCLOUD)?.reasons?.join(' ') ?? ''), `1220 mapeado por engano como CloudPanel fica BLOQUEADO («${byId(NEXTCLOUD)?.reasons?.[0]?.slice(0, 110)}»)`)
+    const cN = await calls(); r = await cpost(c1, { action: 'install_panel', image: NEXTCLOUD, ...GOOD })
+    ok(r.status === 422 && (await calls()) === cN, '… e a instalação do 1220 é recusada no servidor sem chamar o fornecedor')
+    await setRows({ [NEXTCLOUD]: { enabled: false, category: 'app', label: 'Ubuntu 24.04 with Nextcloud', name: 'Nextcloud' } })
+    // Nome comercial do plano vs recursos reais da VM
+    ok(pc.vm?.ramGb === 8 && pc.vm?.divergence == null, `VM real ${pc.vm?.providerPlan ?? '—'} · ${pc.vm?.ramGb} GB RAM · ${pc.vm?.diskGb} GB · ${pc.vm?.currentImage ?? '—'}: sem divergência com o plano de ensaio`)
+    const spec0 = (await one('SELECT plan_specs FROM products WHERE id = ?', [p1.id])).plan_specs
+    await db.query("UPDATE products SET plan_specs = JSON_SET(plan_specs, '$.ramGb', 16) WHERE id = ?", [p1.id])
+    pc = await panels(); ok(/RAM 8 GB no fornecedor vs 16 GB no plano/.test(pc.vm?.divergence ?? ''), `plano comercial diz 16 GB mas a VM real tem 8 GB: divergência assinalada («${pc.vm?.divergence?.slice(0, 90)}…»)`)
+    ok(byId(CYBER)?.eligible === false && /8 GB/.test(byId(CYBER).reasons.join(' ')), 'a elegibilidade usa a RAM REAL (8 GB), não a do nome comercial')
+    await db.query('UPDATE products SET plan_specs = ? WHERE id = ?', [typeof spec0 === 'string' ? spec0 : JSON.stringify(spec0), p1.id])
     console.log('\n3. Interface (desktop): secção, requisitos, cancelar sem enviar')
     let { ctx, p } = await ctxFor(b, DESKTOP, c1.cookie)
     await p.goto(`${BASE}/vps/${SID}`, { waitUntil: 'domcontentloaded' }).catch(() => {})

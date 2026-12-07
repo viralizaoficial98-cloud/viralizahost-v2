@@ -6,7 +6,7 @@ Não foi possível consultar o catálogo real nem a VM 2225125 (não há token d
 - A API devolve cada template só com `{id, name, description, documentation}`: **não há categoria, indicador de painel, licença nem compatibilidade**. A classificação é feita pela ViralizaHost (`classifyTemplate`, heurística por nome) e pelo mapeamento do administrador (Cloud VPS → Integrações → Imagens).
 - Templates novos são importados com `enabled:false`; só o que o administrador activa aparece.
 - A lista «Reinstalar» misturava as categorias e filtrava licenças pagas (`sellable`), plano, RAM e localização; os painéis ficavam de fora ou misturados.
-- A especificação não menciona CloudPanel, cPanel nem Plesk: **IDs reais de templates de painel, licenças e requisitos não estão confirmados** e não foram inventados. O ID 1220 (CloudPanel) existe só no simulador.
+- A especificação não menciona CloudPanel, cPanel nem Plesk: **IDs reais de templates de painel, licenças e requisitos não estão confirmados** e não foram inventados. 
 
 ## O que foi implementado
 - Secção própria «Instalar painel» (separador «SO e aplicações»): por painel mostra nome, SO incluído, licença (confirmada / por confirmar), disponibilidade para o VPS e motivo do bloqueio; «Instalar» só no modelo elegível. CloudPanel e cPanel/WHM surgem primeiro.
@@ -26,3 +26,15 @@ Limitação: o simulador não aborta a ligação do cliente; o «timeout» é co
 
 ## Por verificar antes de produção
 IDs reais dos templates de painel e SO incluído; licenças/requisitos (RAM, disco) por painel; endereço e porta de acesso de cada painel; consulta só-leitura à VM 2225125 com o token real.
+
+## Actualização — resultado da sonda de leitura em produção (modo live)
+Dados **comunicados pelo responsável a partir da execução da sonda** (a saída não foi colada nesta conversa: não foi verificada por quem escreveu o código):
+- **1096 = CloudPanel** e **1126 = cPanel/WHM**; **1220 = Nextcloud** (aplicação, não painel).
+- VM 2225125: KVM 2, 8 GB RAM, 100 GB, Ubuntu 26.04 LTS.
+- Os IDs 1220/1200 do simulador anteriores eram inventados: o simulador passa a usar 1096, 1126 e 1220 = Nextcloud (nomes e descrições do simulador, não do fornecedor).
+
+**Nome comercial vs. VM real.** O painel mostrava o plano «VPS NVMe 4» para esta VM; o fornecedor reporta KVM 2 (8 GB). A área do cliente passa a mostrar os recursos reais («VPS no fornecedor: KVM 2 · … GB RAM …») e um aviso quando divergem do plano comercial; a elegibilidade usa sempre a RAM real (8 GB), nunca o nome comercial. A causa da divergência (plano mal associado à VM ou nome comercial desactualizado) tem de ser confirmada administrativamente.
+
+**Protecção contra confusão de IDs.** Um painel só é oferecido se o nome do template no fornecedor ainda indicar a mesma família (CloudPanel, cPanel/WHM, Plesk…): mesmo que o 1220 fosse mapeado como «CloudPanel» no catálogo, fica bloqueado («o nome desta imagem no fornecedor não corresponde…») e a instalação é recusada no servidor sem contactar o fornecedor. Teste unitário `scripts/vps/vps-paineis-catalogo.test.mjs` e e2e.
+
+**Painéis desactivados.** Importados desactivados e com licença por confirmar; nada os activa automaticamente. Continuam a depender de validação administrativa: licença, requisitos, compatibilidade (plano/localização/RAM), SO incluído e endereço/porta de acesso. Enquanto não houver painéis activados, o cliente vê o estado «catálogo vazio».

@@ -5,7 +5,7 @@ import { getPool } from '@/lib/db/pool'
 import { createHash, randomUUID } from 'node:crypto'
 import { imageRow, loadVpsSettings, publicVpsOptions, vpsClient } from './settings'
 import { ACTION_PENDING, type VpsAction } from './hostinger-vps'
-import { VPS_CLIENT_STATE, accessUrlFor, fitsLocation, vpsClientState, type VpsClientState } from './install-shared'
+import { VPS_CLIENT_STATE, accessUrlFor, fitsLocation, vpsClientState, panelFamily, type VpsClientState } from './install-shared'
 import { VPS_CYCLES } from '@/lib/commerce/vps-shared'
 import { assertVmNotProtected, loadCloudSettings } from './cloud'
 import { invalidateHostKeys } from './hostkeys'
@@ -240,7 +240,7 @@ export interface InstallOpView {
 }
 export interface PanelCatalog {
   status: 'ok' | 'empty' | 'provider_unavailable'; message: string | null
-  vm: { state: string | null; ramGb: number | null; busy: boolean } | null
+  vm: { state: string | null; ramGb: number | null; busy: boolean; providerPlan: string | null; cpus: number | null; diskGb: number | null; currentImage: string | null; commercialPlan: string | null; divergence: string | null } | null
   panels: PanelOption[]; operation: InstallOpView | null
 }
 const NO_EVIDENCE_SECONDS = () => Math.max(5, Number(process.env.VPS_INSTALL_NO_EVIDENCE_SECONDS) || 120)
@@ -257,7 +257,7 @@ async function liveVm(client: any, vmId: string) {
 const vmRamGb = (vm: any) => (vm?.memory ? Math.round((Number(vm.memory) / 1024) * 10) / 10 : null)
 
 /** Elegibilidade de uma opção (revalidada no servidor em cada pedido). Reúne motivos de bloqueio e limitações não verificáveis. */
-function evaluate(img: any, ctx: { plan: { slug: string; ramGb: number | null }; locationId: string | null; currentId: string; live: Awaited<ReturnType<typeof liveVm>>; templates: Set<string> | null; active: any | null }) {
+function evaluate(img: any, ctx: { plan: { slug: string; ramGb: number | null }; locationId: string | null; currentId: string; live: Awaited<ReturnType<typeof liveVm>>; templates: Map<string, string> | null; active: any | null }) {
   const reasons: string[] = [], limitations: string[] = []
   const { live } = ctx
   if (ctx.active) reasons.push('Há uma instalação em curso ou por confirmar neste VPS.')
@@ -274,6 +274,11 @@ function evaluate(img: any, ctx: { plan: { slug: string; ramGb: number | null };
   else if (!img.licenseConfirmed && !cur) reasons.push('Licença e requisitos por confirmar pela equipa: ainda não é possível instalar. Pedir suporte acelera a confirmação.')
   if (cur) reasons.push('Este painel já está instalado neste VPS.')
   if (ctx.templates && !ctx.templates.has(img.id)) reasons.push('Esta imagem já não está disponível no fornecedor.')
+  // O ID tem de continuar a ser o MESMO produto no fornecedor: se o nome do template já não é o do painel (ex.: ID reutilizado para outra aplicação), bloqueia
+  else if (ctx.templates && img.category === 'panel') {
+    const fam = panelFamily(`${img.name ?? ''} ${img.label ?? ''}`), live = ctx.templates.get(img.id) ?? ''
+    if (fam && panelFamily(live) !== fam) reasons.push(`O nome desta imagem no fornecedor («${live || 'sem nome'}») não corresponde ao painel ${fam}: bloqueado até a equipa confirmar o ID.`)
+  }
   if (live.ok) {
     const st = String(live.vm?.state ?? '')
     if (!['running', 'stopped'].includes(st)) reasons.push(`O VPS está no estado «${st || 'desconhecido'}»: aguarde que fique ligado ou desligado.`)
@@ -282,14 +287,27 @@ function evaluate(img: any, ctx: { plan: { slug: string; ramGb: number | null };
   return { eligible: reasons.length === 0, reasons, limitations }
 }
 
-async function templateIds(client: any): Promise<Set<string> | null> {
-  try { return new Set((await client.templates() as { id: number }[]).map(t => String(t.id))) } catch { return null }
+async function templateIds(client: any): Promise<Map<string, string> | null> {
+  try { return new Map((await client.templates() as { id: number; name?: string }[]).map(t => [String(t.id), String(t.name ?? '')] as [string, string])) } catch { return null }
 }
 
 async function planCtx(r: any) {
   let specs: { ramGb?: number | null } = {}
   try { specs = json(r.plan_specs) ?? {} } catch { /* */ }
   return { slug: String(r.plan_slug ?? ''), ramGb: specs.ramGb ?? null }
+}
+
+/** Recursos REAIS da VM no fornecedor face ao nome comercial do plano: divergências ficam visíveis (a elegibilidade usa sempre a VM real). */
+export function specsView(r: any, vm: any) {
+  let specs: { ramGb?: number | null; diskGb?: number | null; vcpu?: number | null } = {}
+  try { specs = json(r.plan_specs) ?? {} } catch { /* */ }
+  const ramGb = vmRamGb(vm), diskGb = vm?.disk ? Math.round(Number(vm.disk) / 1024) : null
+  const diffs: string[] = []
+  if (specs.ramGb != null && ramGb != null && Math.abs(specs.ramGb - ramGb) > 0.5) diffs.push(`RAM ${ramGb} GB no fornecedor vs ${specs.ramGb} GB no plano`)
+  if (specs.diskGb != null && diskGb != null && Math.abs(specs.diskGb - diskGb) > 5) diffs.push(`disco ${diskGb} GB vs ${specs.diskGb} GB`)
+  if (specs.vcpu != null && vm?.cpus != null && Number(vm.cpus) !== Number(specs.vcpu)) diffs.push(`${vm.cpus} vCPU vs ${specs.vcpu}`)
+  return { providerPlan: vm?.plan ? String(vm.plan) : null, cpus: vm?.cpus != null ? Number(vm.cpus) : null, diskGb, currentImage: vm?.template?.name ? String(vm.template.name) : null, commercialPlan: r.plan_name ? String(r.plan_name) : null,
+    divergence: diffs.length ? `Os recursos reais deste VPS no fornecedor diferem do plano «${r.plan_name ?? ''}»: ${diffs.join('; ')}. A elegibilidade usa sempre os recursos reais.` : null }
 }
 
 /** Catálogo de painéis para este VPS do cliente, com elegibilidade, estado do fornecedor e da última operação. */
@@ -314,7 +332,7 @@ export async function panelCatalog(profileId: string, serviceId: string): Promis
   const message = status === 'provider_unavailable' ? 'Não foi possível consultar o catálogo de imagens do fornecedor agora. Isto é temporário: tente novamente dentro de instantes.'
     : status === 'empty' ? 'Ainda não há imagens de painel publicadas para este VPS. Os sistemas operativos continuam disponíveis em «Reinstalar»; peça suporte para saber se um painel pode ser instalado.' : null
   const op = await latestOperation(serviceId, r)
-  return { status, message, vm: live.ok ? { state: live.vm?.state ?? null, ramGb: vmRamGb(live.vm), busy: live.vm?.actions_lock === 'locked' || live.acts.some(a => ACTION_PENDING.includes(String(a.state))) } : null, panels, operation: op }
+  return { status, message, vm: live.ok ? { state: live.vm?.state ?? null, ramGb: vmRamGb(live.vm), busy: live.vm?.actions_lock === 'locked' || live.acts.some(a => ACTION_PENDING.includes(String(a.state))), ...specsView(r, live.vm) } : null, panels, operation: op }
 }
 
 /** Reconcilia a operação activa com o fornecedor (sem enviar nada): aceita, em curso, concluída, falhada ou por confirmar. */
